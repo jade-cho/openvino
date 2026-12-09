@@ -1,0 +1,476 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "decoder_attn_opt.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <string>
+
+#include "intel_gpu/primitives/decoder_attn.hpp"
+#include "../primitive_ocl_base.hpp"
+#include "../utils/kernel_generator.hpp"
+
+namespace ov::intel_gpu::ocl {
+namespace {
+
+constexpr size_t lws = 256;          // 16 sub-groups of 16 lanes
+constexpr size_t group_size = 128;   // int4 weight quantization group
+
+size_t env_size(const char* name, size_t def) {
+    const char* v = std::getenv(name);
+    return v != nullptr && *v != '\0' ? static_cast<size_t>(std::stoul(v)) : def;
+}
+
+// Tokens of a [T.., W] layout.
+size_t token_count(const layout& l) {
+    if (l.is_dynamic()) {
+        return 1;
+    }
+    const auto shape = l.get_shape();
+    return shape.empty() ? 1 : ov::shape_size(shape) / shape.back();
+}
+
+// Rows of a [N, K] weight input.
+size_t rows(const RuntimeParams& params, size_t idx) {
+    return params.get_input_layout(idx).get_shape()[0];
+}
+
+size_t cols(const RuntimeParams& params, size_t idx) {
+    return params.get_input_layout(idx).get_shape()[1];
+}
+
+void set_token_scalar(KernelData& kd, size_t tokens) {
+    kd.params.scalars.clear();
+    scalar_desc desc;
+    desc.t = scalar_desc::Types::INT32;
+    desc.v.s32 = static_cast<int32_t>(tokens);
+    kd.params.scalars.push_back(desc);
+}
+
+// Number of persistent work-groups of decoder_post_attn. All of them must be resident at once
+// (grid barrier): 2 work-groups of 16 threads per Xe-core for decode; the multi-token stage keeps
+// 8 tokens of int8 activations (about 88 KB) in local memory, so only 1 per Xe-core is resident.
+size_t post_attn_work_groups(const RuntimeParams& params, size_t tokens_per_pass) {
+    const auto& info = params.get_device_info();
+    const size_t xe_cores = std::max<size_t>(1, info.execution_units_count / 8);
+    if (tokens_per_pass > 1) {
+        return env_size("OV_GPU_MK_NWG_PREFILL", xe_cores);
+    }
+    return env_size("OV_GPU_MK_NWG", xe_cores * 2);
+}
+
+// Work-groups per head of the decode pre_attn kernel (1, 2 or 4; see decoder_pre_attn_opt.cl).
+// More parts per head were slower on B70 (each repeats the RMSNorm + quantization prologue).
+size_t pre_attn_split() {
+    return env_size("OV_GPU_MK_PRE_SPLIT", 1);
+}
+
+class DecoderPreAttnGenerator : public KernelGenerator {
+public:
+    explicit DecoderPreAttnGenerator(size_t tokens_per_pass, std::string_view suffix)
+        : KernelGenerator("decoder_pre_attn_opt", suffix),
+          m_tb(tokens_per_pass) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = KernelGenerator::get_jit_constants(params);
+        const auto desc = params.typed_desc<decoder_pre_attn>();
+        jit.make("MK_H", cols(params, 2));
+        jit.make("MK_D", desc->head_size);
+        jit.make("MK_QH", desc->q_heads);
+        jit.make("MK_KVH", desc->kv_heads);
+        jit.make("MK_NH", desc->q_heads + 2 * desc->kv_heads);
+        jit.make("MK_GS", group_size);
+        jit.make("MK_TB", m_tb);
+        jit.make("MK_LWS", lws);
+        jit.make("MK_EPS", desc->epsilon);
+        jit.make("MK_QK_EPS", desc->qk_epsilon);
+        jit.make("MK_KS", env_size("OV_GPU_MK_PRE_KS", 2));  // sub-groups per 16-row tile
+        jit.make("MK_SPLIT", pre_attn_split());
+        jit.make("MK_X2", m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0);  // residual int8 activations
+        jit.make("MK_SPIN_MAX", env_size("OV_GPU_MK_SPIN_MAX", 1U << 24));
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        Arguments args;
+        for (uint32_t i = 0; i < 8; i++) {
+            args.push_back({ArgumentDescriptor::Types::INPUT, i});
+        }
+        for (uint32_t i = 0; i < 3; i++) {
+            args.push_back({ArgumentDescriptor::Types::OUTPUT, i});
+        }
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 3});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
+        return args;
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
+            const auto desc = params.typed_desc<decoder_pre_attn>();
+            const size_t tokens = token_count(params.get_output_layout(0));
+            const size_t heads = desc->q_heads + 2 * desc->kv_heads;
+            kd.params.workGroups.global = {heads * pre_attn_split() * lws, 1, 1};
+            kd.params.workGroups.local = {lws, 1, 1};
+            set_token_scalar(kd, tokens);
+        }};
+    }
+
+private:
+    size_t m_tb;
+};
+
+class DecoderPostAttnGenerator : public KernelGenerator {
+public:
+    explicit DecoderPostAttnGenerator(size_t tokens_per_pass, std::string_view suffix)
+        : KernelGenerator("decoder_post_attn_opt", suffix),
+          m_tb(tokens_per_pass) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = KernelGenerator::get_jit_constants(params);
+        const auto desc = params.typed_desc<decoder_post_attn>();
+        jit.make("MK_H", rows(params, 2));
+        jit.make("MK_A", cols(params, 2));
+        jit.make("MK_F", rows(params, 5));
+        jit.make("MK_GS", group_size);
+        jit.make("MK_TB", m_tb);
+        jit.make("MK_LWS", lws);
+        jit.make("MK_EPS", desc->epsilon);
+        jit.make("MK_SPIN_MAX", env_size("OV_GPU_MK_SPIN_MAX", 1U << 24));
+        jit.make("MK_KS", env_size("OV_GPU_MK_KS", 8));  // sub-groups per 16-row tile
+        jit.make("MK_X2", m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0);  // residual int8 activations
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        Arguments args;
+        for (uint32_t i = 0; i < 11; i++) {
+            args.push_back({ArgumentDescriptor::Types::INPUT, i});
+        }
+        args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
+        return args;
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        const size_t tb = m_tb;
+        return DispatchDataFunc{[tb](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
+            const size_t tokens = token_count(params.get_output_layout(0));
+            kd.params.workGroups.global = {post_attn_work_groups(params, tb) * lws, 1, 1};
+            kd.params.workGroups.local = {lws, 1, 1};
+            set_token_scalar(kd, tokens);
+        }};
+    }
+
+private:
+    size_t m_tb;
+};
+
+// Multi-token stages (decoder_attn_prefill.cl): plain launches of int8 quantization, DPAS GEMM
+// with a fused epilogue, and q/k norm + RoPE. Prefill is compute bound, so a persistent launch
+// that re-reads all weights per few tokens loses to GEMM tiles that reuse each weight tile across
+// 16 tokens per sub-group and MK_SGM sub-groups per work-group.
+enum class PrefillStep { pre_quant, pre_qkv, pre_rope, post_quant_attn, post_o, post_quant_h, post_gate_up, post_quant_act, post_down };
+
+constexpr int op_quant = 0;
+constexpr int op_gemm = 1;
+constexpr int op_rope = 2;
+constexpr int epi_res = 0;
+constexpr int epi_swiglu = 1;
+constexpr int epi_store = 2;
+
+// Internal buffers of the multi-token stages. Pre: 0 xq, 1 xsc, 2 qkv. Post: 0 barrier, 1 act, 2 xq, 3 xsc.
+struct PrefillStepInfo {
+    int op;
+    int epi;      // op_gemm
+    bool rms;     // op_quant
+    size_t n_in;  // weight input giving N (op_gemm)
+    size_t nb;    // 16-row weight tiles per sub-group (op_gemm)
+};
+
+PrefillStepInfo step_info(PrefillStep step) {
+    switch (step) {
+    case PrefillStep::pre_quant:       return {op_quant, 0, true, 0, 0};
+    case PrefillStep::pre_qkv:         return {op_gemm, epi_store, false, 2, 2};
+    case PrefillStep::pre_rope:        return {op_rope, 0, false, 0, 0};
+    case PrefillStep::post_quant_attn: return {op_quant, 0, false, 0, 0};
+    case PrefillStep::post_o:          return {op_gemm, epi_res, false, 2, 1};
+    case PrefillStep::post_quant_h:    return {op_quant, 0, true, 0, 0};
+    case PrefillStep::post_gate_up:    return {op_gemm, epi_swiglu, false, 5, 1};
+    case PrefillStep::post_quant_act:  return {op_quant, 0, false, 0, 0};
+    case PrefillStep::post_down:       return {op_gemm, epi_res, false, 9, 1};
+    }
+    OPENVINO_THROW("unknown prefill step");
+}
+
+bool is_pre(PrefillStep step) {
+    return step == PrefillStep::pre_quant || step == PrefillStep::pre_qkv || step == PrefillStep::pre_rope;
+}
+
+// Reduction width K of the step (weight inputs are [N, K] int4).
+size_t step_k(const RuntimeParams& params, PrefillStep step) {
+    switch (step) {
+    case PrefillStep::pre_quant:       return cols(params, 2);
+    case PrefillStep::pre_qkv:         return cols(params, 2);
+    case PrefillStep::post_quant_attn: return cols(params, 2);
+    case PrefillStep::post_o:          return cols(params, 2);
+    case PrefillStep::post_quant_h:    return rows(params, 2);
+    case PrefillStep::post_gate_up:    return rows(params, 2);
+    case PrefillStep::post_quant_act:  return rows(params, 5);
+    case PrefillStep::post_down:       return rows(params, 5);
+    case PrefillStep::pre_rope:        break;
+    }
+    return 0;
+}
+
+size_t prefill_sgm() {
+    return env_size("OV_GPU_MK_PF_SGM", 4);
+}
+
+class DecoderPrefillGenerator : public KernelGenerator {
+public:
+    DecoderPrefillGenerator(PrefillStep step, std::string_view suffix) : KernelGenerator("decoder_attn_prefill", suffix), m_step(step) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = KernelGenerator::get_jit_constants(params);
+        const auto info = step_info(m_step);
+        jit.make("MK_OP", info.op);
+        if (info.op == op_quant) {
+            jit.make("MK_K", step_k(params, m_step));
+            jit.make("MK_RMS", info.rms ? 1 : 0);
+            jit.make("MK_EPS", is_pre(m_step) ? params.typed_desc<decoder_pre_attn>()->epsilon : params.typed_desc<decoder_post_attn>()->epsilon);
+            jit.make("MK_LWS", lws);
+        } else if (info.op == op_gemm) {
+            jit.make("MK_K", step_k(params, m_step));
+            jit.make("MK_N", rows(params, info.n_in));
+            jit.make("MK_NB", info.nb);
+            jit.make("MK_EPI", info.epi);
+            jit.make("MK_SGM", prefill_sgm());
+        } else {
+            const auto desc = params.typed_desc<decoder_pre_attn>();
+            jit.make("MK_D", desc->head_size);
+            jit.make("MK_QH", desc->q_heads);
+            jit.make("MK_KVH", desc->kv_heads);
+            jit.make("MK_NH", desc->q_heads + 2 * desc->kv_heads);
+            jit.make("MK_QK_EPS", desc->qk_epsilon);
+        }
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        using T = ArgumentDescriptor::Types;
+        const auto in = [](uint32_t i) { return ArgumentDescriptor{T::INPUT, i}; };
+        const auto out = [](uint32_t i) { return ArgumentDescriptor{T::OUTPUT, i}; };
+        const auto ib = [](uint32_t i) { return ArgumentDescriptor{T::INTERNAL_BUFFER, i}; };
+        Arguments args;
+        switch (m_step) {
+        case PrefillStep::pre_quant:       args = {in(0), in(1), ib(0), ib(1)}; break;
+        case PrefillStep::pre_qkv:         args = {ib(0), ib(1), in(2), in(3), ib(2)}; break;
+        case PrefillStep::pre_rope:        args = {ib(2), in(4), in(5), in(6), in(7), out(0), out(1), out(2)}; break;
+        case PrefillStep::post_quant_attn: args = {in(0), ib(2), ib(3)}; break;
+        case PrefillStep::post_o:          args = {ib(2), ib(3), in(2), in(3), in(1), out(0)}; break;
+        case PrefillStep::post_quant_h:    args = {out(0), in(4), ib(2), ib(3)}; break;
+        case PrefillStep::post_gate_up:    args = {ib(2), ib(3), in(5), in(6), in(7), in(8), ib(1)}; break;
+        case PrefillStep::post_quant_act:  args = {ib(1), ib(2), ib(3)}; break;
+        case PrefillStep::post_down:       args = {ib(2), ib(3), in(9), in(10), out(0), out(0)}; break;
+        }
+        args.push_back({T::SCALAR, 0});
+        return args;
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        const PrefillStep step = m_step;
+        return DispatchDataFunc{[step](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
+            const auto info = step_info(step);
+            const size_t tokens = token_count(params.get_output_layout(0));
+            auto& wg = kd.params.workGroups;
+            if (info.op == op_quant) {
+                wg.global = {tokens * lws, 1, 1};
+                wg.local = {lws, 1, 1};
+            } else if (info.op == op_gemm) {
+                const size_t sgm = prefill_sgm();
+                const size_t mb = 16 * sgm;
+                wg.global = {(tokens + mb - 1) / mb * mb, rows(params, info.n_in) / (16 * info.nb), 1};
+                wg.local = {mb, 1, 1};
+            } else {
+                const auto desc = params.typed_desc<decoder_pre_attn>();
+                wg.global = {(desc->q_heads + 2 * desc->kv_heads) * desc->head_size, tokens, 1};
+                wg.local = {desc->head_size, 1, 1};
+            }
+            set_token_scalar(kd, tokens);
+        }};
+    }
+
+private:
+    PrefillStep m_step;
+};
+
+class DecoderPreAttnOptImpl : public PrimitiveImplOCL {
+public:
+    DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::DecoderPreAttnOptImpl)
+
+    Stage::Ptr decode = make_stage<DecoderPreAttnGenerator>(1, "decode");
+    Stage::Ptr quant = make_stage<DecoderPrefillGenerator>(PrefillStep::pre_quant, "pf_quant");
+    Stage::Ptr qkv = make_stage<DecoderPrefillGenerator>(PrefillStep::pre_qkv, "pf_qkv");
+    Stage::Ptr rope = make_stage<DecoderPrefillGenerator>(PrefillStep::pre_rope, "pf_rope");
+
+    DecoderPreAttnOptImpl() : PrimitiveImplOCL(DecoderPreAttnOpt::get_type_info_static()) {}
+    DecoderPreAttnOptImpl(const program_node& node, const RuntimeParams& params) : DecoderPreAttnOptImpl() {
+        add_stage(decode, params);
+        add_stage(quant, params);
+        add_stage(qkv, params);
+        add_stage(rope, params);
+    }
+
+    [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
+        return make_deep_copy<DecoderPreAttnOptImpl>(this);
+    }
+
+    std::vector<size_t> get_stages_execution_order(const cldnn::kernel_impl_params& impl_params) const override {
+        if (token_count(impl_params.get_output_layout(0)) == 1) {
+            return {0};
+        }
+        return {1, 2, 3};
+    }
+
+    // Multi-token stages: 0 int8 activations [T, H], 1 their scales [T, H / 128], 2 QKV GEMM output [T, NH * D].
+    // Decode: 3 per-head exchange of the head-norm partial sums, kept across runs and never shared.
+    [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
+        const size_t tokens = token_count(params.get_output_layout(0));
+        const size_t h = params.get_input_layout(0).get_partial_shape().rbegin()->get_length();
+        const size_t nqkv = params.get_input_layout(2).get_partial_shape()[0].get_length();
+        return {BufferDescriptor{tokens * h, ov::element::i8}, BufferDescriptor{tokens * h / group_size, ov::element::f32},
+                BufferDescriptor{tokens * nqkv, ov::element::f16}, BufferDescriptor{8 * 256, ov::element::i32, false, false}};
+    }
+
+    cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
+        // The arrival counters must start at zero; clear them once per allocation.
+        const auto& xchg = instance.get_intermediates_memories().at(3);
+        if (xchg.get() != m_cleared_xchg) {
+            xchg->fill(instance.get_network().get_stream(), events, true);
+            m_cleared_xchg = xchg.get();
+        }
+        return PrimitiveImplOCL::execute(events, instance);
+    }
+
+private:
+    const cldnn::memory* m_cleared_xchg = nullptr;
+};
+
+class DecoderPostAttnOptImpl : public PrimitiveImplOCL {
+public:
+    DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::DecoderPostAttnOptImpl)
+
+    Stage::Ptr decode = make_stage<DecoderPostAttnGenerator>(1, "decode");
+    Stage::Ptr quant_attn = make_stage<DecoderPrefillGenerator>(PrefillStep::post_quant_attn, "pf_quant_attn");
+    Stage::Ptr o_proj = make_stage<DecoderPrefillGenerator>(PrefillStep::post_o, "pf_o");
+    Stage::Ptr quant_h = make_stage<DecoderPrefillGenerator>(PrefillStep::post_quant_h, "pf_quant_h");
+    Stage::Ptr gate_up = make_stage<DecoderPrefillGenerator>(PrefillStep::post_gate_up, "pf_gate_up");
+    Stage::Ptr quant_act = make_stage<DecoderPrefillGenerator>(PrefillStep::post_quant_act, "pf_quant_act");
+    Stage::Ptr down = make_stage<DecoderPrefillGenerator>(PrefillStep::post_down, "pf_down");
+
+    DecoderPostAttnOptImpl() : PrimitiveImplOCL(DecoderPostAttnOpt::get_type_info_static()) {}
+    DecoderPostAttnOptImpl(const program_node& node, const RuntimeParams& params) : DecoderPostAttnOptImpl() {
+        add_stage(decode, params);
+        add_stage(quant_attn, params);
+        add_stage(o_proj, params);
+        add_stage(quant_h, params);
+        add_stage(gate_up, params);
+        add_stage(quant_act, params);
+        add_stage(down, params);
+    }
+
+    [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
+        return make_deep_copy<DecoderPostAttnOptImpl>(this);
+    }
+
+    std::vector<size_t> get_stages_execution_order(const cldnn::kernel_impl_params& impl_params) const override {
+        if (token_count(impl_params.get_output_layout(0)) == 1) {
+            return {0};
+        }
+        return {1, 2, 3, 4, 5, 6};
+    }
+
+    // 0: grid barrier state (arrivals, generation, error flag), kept across runs and never shared.
+    // 1: SwiGLU output [T, F] f16. Multi-token stages: 2 int8 activations [T, F], 3 their scales [T, F / 128].
+    [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
+        const size_t tokens = token_count(params.get_output_layout(0));
+        const size_t ffn = params.get_input_layout(5).get_partial_shape()[0].get_length();
+        return {BufferDescriptor{64, ov::element::i32, false, false}, BufferDescriptor{tokens * ffn, ov::element::f16},
+                BufferDescriptor{tokens * ffn, ov::element::i8}, BufferDescriptor{tokens * ffn / group_size, ov::element::f32}};
+    }
+
+    cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
+        // The barrier counters must start at zero; clear them once per allocation.
+        const auto& bar = instance.get_intermediates_memories().at(0);
+        if (bar.get() != m_cleared_barrier) {
+            bar->fill(instance.get_network().get_stream(), events, true);
+            m_cleared_barrier = bar.get();
+        }
+        return PrimitiveImplOCL::execute(events, instance);
+    }
+
+private:
+    const cldnn::memory* m_cleared_barrier = nullptr;
+};
+
+bool plain_inputs(const program_node& node) {
+    for (size_t i = 0; i < node.get_dependencies().size(); i++) {
+        const auto& l = node.get_input_layout(i);
+        if (l.format != format::get_default_format(l.get_rank()) || static_cast<bool>(l.data_padding)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+in_out_fmts_t default_formats(const program_node& node) {
+    std::vector<format::type> in_fmts;
+    for (size_t i = 0; i < node.get_dependencies().size(); i++) {
+        in_fmts.push_back(format::get_default_format(node.get_input_layout(i).get_rank()));
+    }
+    std::vector<format::type> out_fmts;
+    for (size_t i = 0; i < node.get_outputs_count(); i++) {
+        out_fmts.push_back(format::get_default_format(node.get_output_layout(i).get_rank()));
+    }
+    return {in_fmts, out_fmts};
+}
+
+}  // namespace
+
+std::unique_ptr<primitive_impl> DecoderPreAttnOpt::create_impl(const program_node& node, const RuntimeParams& params) const {
+    OPENVINO_ASSERT(node.is_type<decoder_pre_attn>());
+    return std::make_unique<DecoderPreAttnOptImpl>(node, params);
+}
+
+in_out_fmts_t DecoderPreAttnOpt::query_formats(const program_node& node) const {
+    return default_formats(node);
+}
+
+bool DecoderPreAttnOpt::validate_impl(const program_node& node) const {
+    return plain_inputs(node);
+}
+
+std::unique_ptr<primitive_impl> DecoderPostAttnOpt::create_impl(const program_node& node, const RuntimeParams& params) const {
+    OPENVINO_ASSERT(node.is_type<decoder_post_attn>());
+    return std::make_unique<DecoderPostAttnOptImpl>(node, params);
+}
+
+in_out_fmts_t DecoderPostAttnOpt::query_formats(const program_node& node) const {
+    return default_formats(node);
+}
+
+bool DecoderPostAttnOpt::validate_impl(const program_node& node) const {
+    return plain_inputs(node);
+}
+
+}  // namespace ov::intel_gpu::ocl
+
+BIND_BINARY_BUFFER_WITH_TYPE(ov::intel_gpu::ocl::DecoderPreAttnOptImpl)
+BIND_BINARY_BUFFER_WITH_TYPE(ov::intel_gpu::ocl::DecoderPostAttnOptImpl)
