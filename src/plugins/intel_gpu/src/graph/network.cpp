@@ -436,6 +436,10 @@ void network::reset_execution(bool wait) const {
     }
 }
 
+memory::ptr network::get_input_data(const primitive_inst& inst) {
+    return inst.output_memory_ptr();
+}
+
 event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, bool need_to_check_memory_to_set) {
     GPU_DEBUG_TRACE_DETAIL << "Set input " << id << " " << data->get_layout().to_short_string() << std::endl;
     auto primitive_inst = find_primitive(id);

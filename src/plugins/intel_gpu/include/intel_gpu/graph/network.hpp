@@ -165,6 +165,8 @@ public:
     // Returns whether the buffer of network output `output_id` may be the buffer of network input `input_id`.
     bool may_alias(const primitive_id& output_id, const primitive_id& input_id) const;
     std::shared_ptr<primitive_inst> get_primitive(const primitive_id& id);
+    // Memory currently bound to input primitive `inst` (nullptr when unset).
+    static memory::ptr get_input_data(const primitive_inst& inst);
     std::shared_ptr<const primitive_inst> get_primitive(const primitive_id& id) const;
     std::string get_primitive_info(const primitive_id& id) const;
     std::string get_implementation_info(const primitive_id& id) const;

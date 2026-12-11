@@ -35,7 +35,7 @@ DecoderPreAttn::DecoderPreAttn(const ov::OutputVector& args, size_t q_heads, siz
 }
 
 void DecoderPreAttn::validate_and_infer_types() {
-    NODE_VALIDATION_CHECK(this, get_input_size() == 8, "DecoderPreAttn expects 8 inputs");
+    NODE_VALIDATION_CHECK(this, get_input_size() == 9, "DecoderPreAttn expects 9 inputs");
     const auto tokens = token_dim(get_input_partial_shape(0));
     const auto type = get_input_element_type(0);
     const auto q_width = static_cast<int64_t>(m_q_heads * m_head_size);
@@ -64,7 +64,7 @@ DecoderPostAttn::DecoderPostAttn(const ov::OutputVector& args, float epsilon) : 
 }
 
 void DecoderPostAttn::validate_and_infer_types() {
-    NODE_VALIDATION_CHECK(this, get_input_size() == 11, "DecoderPostAttn expects 11 inputs");
+    NODE_VALIDATION_CHECK(this, get_input_size() == 15, "DecoderPostAttn expects 15 inputs");
     set_output_type(0, get_input_element_type(1), get_input_partial_shape(1));
 }
 

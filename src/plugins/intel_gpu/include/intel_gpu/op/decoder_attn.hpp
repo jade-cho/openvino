@@ -12,7 +12,8 @@ namespace ov::intel_gpu::op {
 /// RMSNorm -> fused QKV int4 FC -> per-head q/k RMSNorm -> RoPE (rotate half).
 ///
 /// Inputs:  0 hidden [T.., H] f16, 1 norm gamma [H], 2 qkv weights i4 [QKV, H], 3 qkv scales f16 [QKV, H / G],
-///          4 cos [T, D], 5 sin [T, D], 6 q norm gamma [D], 7 k norm gamma [D]
+///          4 cos [T, D], 5 sin [T, D], 6 q norm gamma [D], 7 k norm gamma [D],
+///          8 qkv scales transposed [H / G, QKV] (oneDNN prefill GEMM)
 /// Outputs: 0 q [T, QH * D], 1 k [T, KVH * D], 2 v [T, KVH * D] (the paged attention inputs)
 class DecoderPreAttn : public ov::op::Op {
 public:
@@ -53,7 +54,8 @@ private:
 /// int4 o_proj + residual -> RMSNorm -> int4 gate/up + SwiGLU -> int4 down + residual.
 ///
 /// Inputs: 0 attention output [T.., A] f16, 1 residual [T.., H] f16, 2/3 o_proj weights/scales,
-///         4 norm gamma [H], 5/6 gate weights/scales, 7/8 up weights/scales, 9/10 down weights/scales
+///         4 norm gamma [H], 5/6 gate weights/scales, 7/8 up weights/scales, 9/10 down weights/scales,
+///         11..14 o / gate / up / down scales transposed [K / G, N] (oneDNN prefill GEMM)
 /// Output: 0 layer output, shape of the residual
 class DecoderPostAttn : public ov::op::Op {
 public:

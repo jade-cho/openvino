@@ -6,11 +6,19 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "intel_gpu/primitives/decoder_attn.hpp"
 #include "../primitive_ocl_base.hpp"
 #include "../utils/kernel_generator.hpp"
+#include "primitive_inst.h"
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#    include <oneapi/dnnl/dnnl.hpp>
+#endif
 
 namespace ov::intel_gpu::ocl {
 namespace {
@@ -141,6 +149,10 @@ protected:
         jit.make("MK_EPS", desc->epsilon);
         jit.make("MK_SPIN_MAX", env_size("OV_GPU_MK_SPIN_MAX", 1U << 24));
         jit.make("MK_KS", env_size("OV_GPU_MK_KS", 8));  // sub-groups per 16-row tile
+        // per phase: o / down (160 tiles) are faster with 16, gate/up with 8 (B70 sweep)
+        jit.make("MK_KS_O", env_size("OV_GPU_MK_KS_O", 16));
+        jit.make("MK_KS_GU", env_size("OV_GPU_MK_KS_GU", 8));
+        jit.make("MK_KS_D", env_size("OV_GPU_MK_KS_D", 16));
         jit.make("MK_X2", m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0);  // residual int8 activations
         return jit;
     }
@@ -199,11 +211,11 @@ PrefillStepInfo step_info(PrefillStep step) {
     case PrefillStep::pre_qkv:         return {op_gemm, epi_store, false, 2, 2};
     case PrefillStep::pre_rope:        return {op_rope, 0, false, 0, 0};
     case PrefillStep::post_quant_attn: return {op_quant, 0, false, 0, 0};
-    case PrefillStep::post_o:          return {op_gemm, epi_res, false, 2, 1};
+    case PrefillStep::post_o:          return {op_gemm, epi_res, false, 2, env_size("OV_GPU_MK_PF_NB_O", 2)};
     case PrefillStep::post_quant_h:    return {op_quant, 0, true, 0, 0};
     case PrefillStep::post_gate_up:    return {op_gemm, epi_swiglu, false, 5, 1};
     case PrefillStep::post_quant_act:  return {op_quant, 0, false, 0, 0};
-    case PrefillStep::post_down:       return {op_gemm, epi_res, false, 9, 1};
+    case PrefillStep::post_down:       return {op_gemm, epi_res, false, 9, env_size("OV_GPU_MK_PF_NB_D", 2)};
     }
     OPENVINO_THROW("unknown prefill step");
 }
@@ -311,6 +323,98 @@ private:
     PrefillStep m_step;
 };
 
+
+// Multi-token prompts of at least this many tokens run the four FC GEMMs with oneDNN instead of
+// the MK tile GEMM (the oneDNN GEMM is faster for large M); quantization, RMSNorm, RoPE and the
+// epilogues stay in the MK stages. Decode is not affected. 256: crossover on PTL-H (MK tile GEMM
+// faster at 224 tokens, oneDNN at 926).
+size_t onednn_min_tokens() {
+    return env_size("OV_GPU_MK_PF_DNN_T", 256);
+}
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+enum class DnnPost { none, residual_add, sum, swish, mul };
+
+// int8 [T, K] activations with f32 per-128 scales (the MK quant stage output) x int4 [N, K]
+// weights with f16 per-128 scales stored [K / 128, N] -> f16 [T, N]. One primitive per T.
+class DnnGemm {
+public:
+    DnnGemm(int64_t k, int64_t n, DnnPost post) : m_k(k), m_n(n), m_post(post) {}
+
+    void run(cldnn::stream& stream,
+             const dnnl::engine& eng,
+             int64_t t,
+             const cldnn::memory::ptr& src,
+             const cldnn::memory::ptr& src_scale,
+             const cldnn::memory::ptr& wei,
+             const cldnn::memory::ptr& wei_scale,
+             const cldnn::memory::ptr& dst,
+             const cldnn::memory::ptr& bin) {
+        using dt = dnnl::memory::data_type;
+        using tag = dnnl::memory::format_tag;
+        // Keep only the primitive of the current T (prompt lengths vary); the other layers with the same T
+        // get it back from the oneDNN primitive cache.
+        if (t != m_t) {
+            m_prim.reset();
+            m_t = t;
+        }
+        auto& prim = m_prim;
+        const dnnl::memory::desc src_md({t, m_k}, dt::s8, tag::ab);
+        const dnnl::memory::desc wei_md({m_k, m_n}, dt::s4, tag::ba);
+        const dnnl::memory::desc dst_md({t, m_n}, dt::f16, tag::ab);
+        const dnnl::memory::desc bin_md({t, m_n}, dt::f16, tag::ab);
+        if (!prim) {
+            dnnl::primitive_attr attr;
+            attr.set_scales(DNNL_ARG_SRC, (1 << 0) + (1 << 1), {1, static_cast<int64_t>(group_size)}, dt::f32);
+            attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) + (1 << 1), {static_cast<int64_t>(group_size), 1}, dt::f16);
+            dnnl::post_ops po;
+            if (m_post == DnnPost::residual_add || m_post == DnnPost::mul) {
+                po.append_binary(m_post == DnnPost::mul ? dnnl::algorithm::binary_mul : dnnl::algorithm::binary_add, bin_md);
+            } else if (m_post == DnnPost::sum) {
+                po.append_sum(1.0F);
+            } else if (m_post == DnnPost::swish) {
+                po.append_eltwise(dnnl::algorithm::eltwise_swish, 1.0F, 0.0F);
+            }
+            attr.set_post_ops(po);
+            prim = std::make_shared<dnnl::matmul>(dnnl::matmul::primitive_desc(eng, src_md, wei_md, dst_md, attr));
+        }
+        // Build the oneDNN memory objects only when T or a buffer changes, like the plugin's oneDNN impls:
+        // creating them on every call cost host time on each prefill. The cache holds the buffers, so a
+        // freed buffer can't come back at the same address.
+        std::vector<cldnn::memory::ptr> mems{src, src_scale, wei, wei_scale, dst, bin};
+        if (t != m_args_t || mems != m_mems) {
+            const int64_t groups = m_k / static_cast<int64_t>(group_size);
+            m_args.clear();
+            m_args.insert({DNNL_ARG_SRC, src->get_onednn_memory(src_md)});
+            m_args.insert({DNNL_ARG_WEIGHTS, wei->get_onednn_memory(wei_md)});
+            m_args.insert({DNNL_ARG_DST, dst->get_onednn_memory(dst_md)});
+            m_args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, src_scale->get_onednn_memory(dnnl::memory::desc({t, groups}, dt::f32, tag::ab))});
+            m_args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wei_scale->get_onednn_memory(dnnl::memory::desc({groups, m_n}, dt::f16, tag::ab))});
+            if (bin) {
+                m_args.insert({DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1, bin->get_onednn_memory(bin_md)});
+            }
+            m_args_t = t;
+            m_mems = std::move(mems);
+        }
+        prim->execute(stream.get_onednn_stream(), m_args);
+    }
+
+private:
+    int64_t m_k;
+    int64_t m_n;
+    DnnPost m_post;
+    int64_t m_t = 0;
+    std::shared_ptr<dnnl::matmul> m_prim;
+    int64_t m_args_t = 0;
+    std::vector<cldnn::memory::ptr> m_mems;
+    std::unordered_map<int, dnnl::memory> m_args;
+};
+
+int64_t dim(const cldnn::memory::ptr& m, size_t i) {
+    return static_cast<int64_t>(m->get_layout().get_shape()[i]);
+}
+#endif
+
 class DecoderPreAttnOptImpl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::DecoderPreAttnOptImpl)
@@ -352,15 +456,40 @@ public:
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
         // The arrival counters must start at zero; clear them once per allocation.
         const auto& xchg = instance.get_intermediates_memories().at(3);
-        if (xchg.get() != m_cleared_xchg) {
-            xchg->fill(instance.get_network().get_stream(), events, true);
-            m_cleared_xchg = xchg.get();
+        // Every shape change reinterprets the buffer into a new object over the same allocation, so compare the
+        // allocation: a fill on each prefill after decode left the GPU idle in each layer. Holding the cleared
+        // object keeps its allocation alive, so a new allocation can't reuse the address.
+        std::vector<cldnn::event::ptr> deps = events;
+        if (!m_cleared_xchg || xchg->buffer_ptr() != m_cleared_xchg->buffer_ptr()) {
+            deps = {xchg->fill(instance.get_network().get_stream(), events, false)};
+            m_cleared_xchg = xchg;
         }
-        return PrimitiveImplOCL::execute(events, instance);
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        const size_t tokens = token_count(instance.get_impl_params()->get_output_layout(0));
+        if (tokens > 1 && tokens >= onednn_min_tokens()) {
+            // Refresh kernel arguments and dispatch data like PrimitiveImplOCL::execute(); without it the MK
+            // stages kept the buffers of the previous prompt length (GPU page fault in WWB).
+            update_rt_params(instance);
+            auto& stream = instance.get_network().get_stream();
+            const auto& eng = instance.get_network().get_engine().get_onednn_engine();
+            const auto& ib = instance.get_intermediates_memories();
+            auto ev = execute_stage(deps, instance, quant);
+            const auto w = instance.dep_memory_ptr(2);
+            if (!m_qkv) {
+                m_qkv = std::make_shared<DnnGemm>(dim(w, 1), dim(w, 0), DnnPost::none);
+            }
+            m_qkv->run(stream, eng, static_cast<int64_t>(tokens), ib[0], ib[1], w, instance.dep_memory_ptr(8), ib[2], nullptr);
+            return execute_stage({ev}, instance, rope);
+        }
+#endif
+        return PrimitiveImplOCL::execute(deps, instance);
     }
 
 private:
-    const cldnn::memory* m_cleared_xchg = nullptr;
+    cldnn::memory::ptr m_cleared_xchg;
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    std::shared_ptr<DnnGemm> m_qkv;
+#endif
 };
 
 class DecoderPostAttnOptImpl : public PrimitiveImplOCL {
@@ -398,26 +527,69 @@ public:
     }
 
     // 0: grid barrier state (arrivals, generation, error flag), kept across runs and never shared.
-    // 1: SwiGLU output [T, F] f16. Multi-token stages: 2 int8 activations [T, F], 3 their scales [T, F / 128].
+    // 1: SwiGLU output [T, F] f16. Multi-token stages: 2 int8 activations [T, F], 3 their scales [T, F / 128],
+    // 4 silu(gate) [T, F] f16 (oneDNN GEMM path only).
     [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
         const size_t tokens = token_count(params.get_output_layout(0));
         const size_t ffn = params.get_input_layout(5).get_partial_shape()[0].get_length();
         return {BufferDescriptor{64, ov::element::i32, false, false}, BufferDescriptor{tokens * ffn, ov::element::f16},
-                BufferDescriptor{tokens * ffn, ov::element::i8}, BufferDescriptor{tokens * ffn / group_size, ov::element::f32}};
+                BufferDescriptor{tokens * ffn, ov::element::i8}, BufferDescriptor{tokens * ffn / group_size, ov::element::f32},
+                BufferDescriptor{tokens > 1 && tokens >= onednn_min_tokens() ? tokens * ffn : 1, ov::element::f16}};
     }
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
         // The barrier counters must start at zero; clear them once per allocation.
         const auto& bar = instance.get_intermediates_memories().at(0);
-        if (bar.get() != m_cleared_barrier) {
-            bar->fill(instance.get_network().get_stream(), events, true);
-            m_cleared_barrier = bar.get();
+        // Every shape change reinterprets the buffer into a new object over the same allocation, so compare the
+        // allocation: a fill on each prefill after decode left the GPU idle in each layer. Holding the cleared
+        // object keeps its allocation alive, so a new allocation can't reuse the address.
+        std::vector<cldnn::event::ptr> deps = events;
+        if (!m_cleared_barrier || bar->buffer_ptr() != m_cleared_barrier->buffer_ptr()) {
+            deps = {bar->fill(instance.get_network().get_stream(), events, false)};
+            m_cleared_barrier = bar;
         }
-        return PrimitiveImplOCL::execute(events, instance);
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        const size_t tokens = token_count(instance.get_impl_params()->get_output_layout(0));
+        if (tokens > 1 && tokens >= onednn_min_tokens()) {
+            // Refresh kernel arguments and dispatch data like PrimitiveImplOCL::execute(); without it the MK
+            // stages kept the buffers of the previous prompt length (GPU page fault in WWB).
+            update_rt_params(instance);
+            auto& stream = instance.get_network().get_stream();
+            const auto& eng = instance.get_network().get_engine().get_onednn_engine();
+            const auto& ib = instance.get_intermediates_memories();
+            const auto out = instance.output_memory_ptr(0);
+            const auto t = static_cast<int64_t>(tokens);
+            const auto wo = instance.dep_memory_ptr(2);
+            const auto wg = instance.dep_memory_ptr(5);
+            const auto wu = instance.dep_memory_ptr(7);
+            const auto wd = instance.dep_memory_ptr(9);
+            if (!m_o) {
+                m_o = std::make_shared<DnnGemm>(dim(wo, 1), dim(wo, 0), DnnPost::residual_add);
+                m_gate = std::make_shared<DnnGemm>(dim(wg, 1), dim(wg, 0), DnnPost::swish);
+                m_up = std::make_shared<DnnGemm>(dim(wu, 1), dim(wu, 0), DnnPost::mul);
+                m_down = std::make_shared<DnnGemm>(dim(wd, 1), dim(wd, 0), DnnPost::sum);
+            }
+            auto ev = execute_stage(deps, instance, quant_attn);
+            m_o->run(stream, eng, t, ib[2], ib[3], wo, instance.dep_memory_ptr(11), out, instance.dep_memory_ptr(1));
+            ev = execute_stage({ev}, instance, quant_h);
+            m_gate->run(stream, eng, t, ib[2], ib[3], wg, instance.dep_memory_ptr(12), ib[4], nullptr);
+            m_up->run(stream, eng, t, ib[2], ib[3], wu, instance.dep_memory_ptr(13), ib[1], ib[4]);
+            ev = execute_stage({ev}, instance, quant_act);
+            m_down->run(stream, eng, t, ib[2], ib[3], wd, instance.dep_memory_ptr(14), out, nullptr);
+            return stream.enqueue_marker({});
+        }
+#endif
+        return PrimitiveImplOCL::execute(deps, instance);
     }
 
 private:
-    const cldnn::memory* m_cleared_barrier = nullptr;
+    cldnn::memory::ptr m_cleared_barrier;
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    std::shared_ptr<DnnGemm> m_o;
+    std::shared_ptr<DnnGemm> m_gate;
+    std::shared_ptr<DnnGemm> m_up;
+    std::shared_ptr<DnnGemm> m_down;
+#endif
 };
 
 bool plain_inputs(const program_node& node) {

@@ -12,7 +12,7 @@
 // - a tile is 16 rows (lane l = row r0 + l) by all tokens; DPAS M = 8 rows of A are the tokens,
 //   N = 16 lanes are the rows, K = 32 per instruction. The 16 bytes of a row for one K32 step are
 //   the int4 B operand of the lane as they are stored, so the weights need no repacking.
-// - the K groups of a tile are split over MK_KS sub-groups of a work-group, reduced in local memory
+// - the K groups of a tile are split over ks sub-groups of a work-group, reduced in local memory
 // - MK_X2 (decode, MK_TB == 1): residual int8, x ~ sc * (q1 + q2 / 254). q2 is stored as a second
 //   row of xq (xq [2, K]) and rides in DPAS row 1, so the DPAS count is unchanged
 
@@ -34,6 +34,12 @@ extern void __builtin_IB_eu_thread_pause(uint);
 #endif
 
 #define MK_SG (MK_LWS / 16)  // sub-groups per work-group
+#ifndef MK_PREFETCH
+#define MK_PREFETCH 0  // bit 0: o at start, bit 1: gate/up before barrier 1, bit 2: down before barrier 2
+#endif
+#ifndef MK_RED2
+#define MK_RED2 1
+#endif
 #define MK_RB (MK_SG / MK_KS) // 16-row tiles per work-group
 
 // Sum over the work-group. Uniform control flow required.
@@ -114,14 +120,14 @@ inline short8 FUNC(mk_load_a)(const __local char* xq, int k, int k0) {
     return a;
 }
 
-// acc[t] += row (r0 + lane) . x[t] over the 128 groups g = ki, ki + MK_KS, ... of k.
-inline void FUNC(mk_tile_dot)(float* acc, const __global uchar* w, const __global half* s, int k, int r0, int ki,
+// acc[t] += row (r0 + lane) . x[t] over the 128 groups g = ki, ki + ks, ... of k.
+inline void FUNC(mk_tile_dot)(float* acc, const __global uchar* w, const __global half* s, int k, int r0, int ki, int ks,
                               const __local char* xq, const __local float* xsc) {
     const int n = r0 + get_sub_group_local_id();
     const __global uint* wr = (const __global uint*)(w + (size_t)n * (k / 2));
     const __global half* sr = s + (size_t)n * (k / 128);
     const int ng = k / 128;
-    __attribute__((opencl_unroll_hint(MK_DOT_UNROLL))) for (int g = ki; g < ng; g += MK_KS) {
+    __attribute__((opencl_unroll_hint(MK_DOT_UNROLL))) for (int g = ki; g < ng; g += ks) {
         const uint16 b = vload16(0, wr + g * 16);
         const float ws = sr[g];
         int8 c = (int8)(0);
@@ -146,19 +152,60 @@ inline void FUNC(mk_tile_dot)(float* acc, const __global uchar* w, const __globa
     }
 }
 
-// Sums acc over the MK_KS sub-groups of a tile; afterwards the first sub-group of the tile (ki == 0)
+// Two reductions (e.g. gate and up) with one barrier pair. red is [2, MK_SG, MK_TB, 16].
+inline void FUNC(mk_tile_reduce2)(float* acc0, float* acc1, __local float* red, int ks) {
+    const int lane = get_sub_group_local_id();
+    const int sg = get_sub_group_id();
+    __local float* red1 = red + MK_SG * MK_TB * 16;
+    for (int t = 0; t < MK_TB; ++t) {
+        red[(sg * MK_TB + t) * 16 + lane] = acc0[t];
+        red1[(sg * MK_TB + t) * 16 + lane] = acc1[t];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg % ks == 0) {
+        for (int t = 0; t < MK_TB; ++t) {
+            float v0 = 0.0f;
+            float v1 = 0.0f;
+            for (int i = 0; i < ks; ++i) {
+                v0 += red[((sg + i) * MK_TB + t) * 16 + lane];
+                v1 += red1[((sg + i) * MK_TB + t) * 16 + lane];
+            }
+            acc0[t] = v0;
+            acc1[t] = v1;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// Prefetches the weight bytes mk_tile_dot will read for one 16-row tile (rows x k int4 matrix) into
+// the cache, so the loads overlap a prologue or a grid barrier wait.
+inline void FUNC(mk_prefetch_tile)(const __global uchar* w, int k, int rows, int tile, int ki, int ks, int bit) {
+#if MK_PREFETCH
+    if ((MK_PREFETCH & bit) == 0) {
+        return;
+    }
+    if (tile < rows / 16) {
+        for (int g = ki; g < k / 128; g += ks) {
+            intel_sub_group_2d_block_prefetch_32b_16r8x1c((__global void*)w, k / 2, rows, k / 2, (int2)(g * 16, tile * 16));
+            intel_sub_group_2d_block_prefetch_32b_16r8x1c((__global void*)w, k / 2, rows, k / 2, (int2)(g * 16 + 8, tile * 16));
+        }
+    }
+#endif
+}
+
+// Sums acc over the ks sub-groups of a tile; afterwards the first sub-group of the tile (ki == 0)
 // holds the totals. red is [MK_SG, MK_TB, 16]. Uniform control flow required.
-inline void FUNC(mk_tile_reduce)(float* acc, __local float* red) {
+inline void FUNC(mk_tile_reduce)(float* acc, __local float* red, int ks) {
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
     for (int t = 0; t < MK_TB; ++t) {
         red[(sg * MK_TB + t) * 16 + lane] = acc[t];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg % MK_KS == 0) {
+    if (sg % ks == 0) {
         for (int t = 0; t < MK_TB; ++t) {
             float v = 0.0f;
-            for (int i = 0; i < MK_KS; ++i) {
+            for (int i = 0; i < ks; ++i) {
                 v += red[((sg + i) * MK_TB + t) * 16 + lane];
             }
             acc[t] = v;

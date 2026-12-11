@@ -45,10 +45,19 @@ inline void FUNC(mk_grid_barrier)(__global int* bar) {
 //   2. act = silu(gate(rms(h))) * up(rms(h))        (each work-group recomputes rms(h))
 //   3. out = h + down(act)
 // Each phase walks MK_TB tokens at a time: every work-group quantizes the phase input of these
-// tokens to int8 in local memory, then computes 16-row tiles (MK_RB per work-group, round robin over
+// tokens to int8 in local memory, then computes 16-row tiles (MK_SG / ks per work-group, round robin over
 // the grid) on XMX (see decoder_attn_common.cl).
 // MK_SLM_PAD enlarges the local buffer so that at most the intended number of work-groups fit on
 // one Xe-core; otherwise the dispatcher may pack several of them on some cores and leave others idle.
+#ifndef MK_KS_O
+#define MK_KS_O MK_KS
+#endif
+#ifndef MK_KS_GU
+#define MK_KS_GU MK_KS
+#endif
+#ifndef MK_KS_D
+#define MK_KS_D MK_KS
+#endif
 #ifndef MK_SLM_PAD
 #define MK_SLM_PAD 0
 #endif
@@ -71,19 +80,24 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
                               int ntok) {
     __local char xq[MK_TB * MK_F * (1 + MK_X2) + MK_SLM_PAD];
     __local float xsc[MK_TB * (MK_F / 128)];
-    __local float red[MK_SG * MK_TB * 16];
+    __local float red[2 * MK_SG * MK_TB * 16];
     __local float rr[MK_TB];
     __local float tmp[16];
 
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
-    const int ki = sg % MK_KS;
-    const int tile0 = get_group_id(0) * MK_RB + sg / MK_KS;
-    const int tstride = get_num_groups(0) * MK_RB;
-    // Rounds over the tiles are counted per work-group so all its sub-groups hit the same barriers.
-    const int wg_tile0 = get_group_id(0) * MK_RB;
+    // Tile split per phase: ks sub-groups per tile, MK_SG / ks tiles per work-group per round.
+    // Rounds are counted per work-group so all its sub-groups hit the same barriers.
+#define MK_PHASE_SPLIT(ks)                                   \
+    const int ki = sg % (ks);                                \
+    const int tile0 = get_group_id(0) * (MK_SG / (ks)) + sg / (ks); \
+    const int tstride = get_num_groups(0) * (MK_SG / (ks));  \
+    const int wg_tile0 = get_group_id(0) * (MK_SG / (ks));
 
     // 1. o_proj + residual
+    {
+    MK_PHASE_SPLIT(MK_KS_O)
+    FUNC_CALL(mk_prefetch_tile)(o_w, MK_A, MK_H, tile0, ki, MK_KS_O, 1);
     for (int t0 = 0; t0 < ntok * (MK_PHASE_MASK & 1); t0 += MK_TB) {
         const int tb = min(MK_TB, ntok - t0);
         FUNC_CALL(mk_quant_to_local)(attn + (size_t)t0 * MK_A, MK_A, tb, 0, rr, xq, xsc);
@@ -93,9 +107,9 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
                 acc[t] = 0.0f;
             }
             if (tile < MK_H / 16) {
-                FUNC_CALL(mk_tile_dot)(acc, o_w, o_s, MK_A, tile * 16, ki, xq, xsc);
+                FUNC_CALL(mk_tile_dot)(acc, o_w, o_s, MK_A, tile * 16, ki, MK_KS_O, xq, xsc);
             }
-            FUNC_CALL(mk_tile_reduce)(acc, red);
+            FUNC_CALL(mk_tile_reduce)(acc, red, MK_KS_O);
             if (ki == 0 && tile < MK_H / 16) {
                 for (int t = 0; t < tb; ++t) {
                     const size_t idx = (size_t)(t0 + t) * MK_H + tile * 16 + lane;
@@ -104,9 +118,18 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
             }
         }
     }
+    }
+    {
+        const int ki = sg % MK_KS_GU;
+        const int tile0 = get_group_id(0) * (MK_SG / MK_KS_GU) + sg / MK_KS_GU;
+        FUNC_CALL(mk_prefetch_tile)(g_w, MK_H, MK_F, tile0, ki, MK_KS_GU, 2);
+        FUNC_CALL(mk_prefetch_tile)(u_w, MK_H, MK_F, tile0, ki, MK_KS_GU, 2);
+    }
     FUNC_CALL(mk_grid_barrier)(bar);
 
     // 2. RMSNorm + gate/up + SwiGLU
+    {
+    MK_PHASE_SPLIT(MK_KS_GU)
     for (int t0 = 0; t0 < ntok * ((MK_PHASE_MASK >> 1) & 1); t0 += MK_TB) {
         const int tb = min(MK_TB, ntok - t0);
         FUNC_CALL(mk_rms_factor)(out + (size_t)t0 * MK_H, MK_H, tb, MK_EPS, rr, tmp);
@@ -119,11 +142,15 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
                 acc_u[t] = 0.0f;
             }
             if (tile < MK_F / 16) {
-                FUNC_CALL(mk_tile_dot)(acc_g, g_w, g_s, MK_H, tile * 16, ki, xq, xsc);
-                FUNC_CALL(mk_tile_dot)(acc_u, u_w, u_s, MK_H, tile * 16, ki, xq, xsc);
+                FUNC_CALL(mk_tile_dot)(acc_g, g_w, g_s, MK_H, tile * 16, ki, MK_KS_GU, xq, xsc);
+                FUNC_CALL(mk_tile_dot)(acc_u, u_w, u_s, MK_H, tile * 16, ki, MK_KS_GU, xq, xsc);
             }
-            FUNC_CALL(mk_tile_reduce)(acc_g, red);
-            FUNC_CALL(mk_tile_reduce)(acc_u, red);
+#if MK_RED2
+            FUNC_CALL(mk_tile_reduce2)(acc_g, acc_u, red, MK_KS_GU);
+#else
+            FUNC_CALL(mk_tile_reduce)(acc_g, red, MK_KS_GU);
+            FUNC_CALL(mk_tile_reduce)(acc_u, red, MK_KS_GU);
+#endif
             if (ki == 0 && tile < MK_F / 16) {
                 for (int t = 0; t < tb; ++t) {
                     const float g = acc_g[t];
@@ -132,9 +159,17 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
             }
         }
     }
+    }
+    {
+        const int ki = sg % MK_KS_D;
+        const int tile0 = get_group_id(0) * (MK_SG / MK_KS_D) + sg / MK_KS_D;
+        FUNC_CALL(mk_prefetch_tile)(d_w, MK_F, MK_H, tile0, ki, MK_KS_D, 4);
+    }
     FUNC_CALL(mk_grid_barrier)(bar);
 
     // 3. down_proj + residual
+    {
+    MK_PHASE_SPLIT(MK_KS_D)
     for (int t0 = 0; t0 < ntok * ((MK_PHASE_MASK >> 2) & 1); t0 += MK_TB) {
         const int tb = min(MK_TB, ntok - t0);
         FUNC_CALL(mk_quant_to_local)(act + (size_t)t0 * MK_F, MK_F, tb, 0, rr, xq, xsc);
@@ -144,9 +179,9 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
                 acc[t] = 0.0f;
             }
             if (tile < MK_H / 16) {
-                FUNC_CALL(mk_tile_dot)(acc, d_w, d_s, MK_F, tile * 16, ki, xq, xsc);
+                FUNC_CALL(mk_tile_dot)(acc, d_w, d_s, MK_F, tile * 16, ki, MK_KS_D, xq, xsc);
             }
-            FUNC_CALL(mk_tile_reduce)(acc, red);
+            FUNC_CALL(mk_tile_reduce)(acc, red, MK_KS_D);
             if (ki == 0 && tile < MK_H / 16) {
                 for (int t = 0; t < tb; ++t) {
                     const size_t idx = (size_t)(t0 + t) * MK_H + tile * 16 + lane;
@@ -155,5 +190,6 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
+    }
     }
 }

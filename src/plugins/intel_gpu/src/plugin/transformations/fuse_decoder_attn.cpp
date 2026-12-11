@@ -97,6 +97,20 @@ std::shared_ptr<ov::op::internal::RoPE> fused_norm_rope(const std::shared_ptr<ov
     return rope;
 }
 
+// [N, K / G] scales as a [K / G, N] constant: the layout oneDNN expects for grouped weight scales.
+ov::Output<ov::Node> transposed_scales(const ov::Output<ov::Node>& scales) {
+    auto c = ov::as_type_ptr<ov::op::v0::Constant>(scales.get_node_shared_ptr());
+    const auto shape = c->get_shape();
+    const auto* src = c->get_data_ptr<ov::float16>();
+    std::vector<ov::float16> dst(shape[0] * shape[1]);
+    for (size_t n = 0; n < shape[0]; n++) {
+        for (size_t g = 0; g < shape[1]; g++) {
+            dst[g * shape[0] + n] = src[n * shape[1] + g];
+        }
+    }
+    return std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{shape[1], shape[0]}, dst);
+}
+
 ov::Output<ov::Node> other_input(const std::shared_ptr<ov::Node>& add, const ov::Node* known) {
     return add->get_input_node_ptr(0) == known ? add->input_value(1) : add->input_value(0);
 }
@@ -155,7 +169,8 @@ bool FuseDecoderPreAttn::run_on_model(const std::shared_ptr<ov::Model>& model) {
                                                                                          q_rope->input_value(1),
                                                                                          q_rope->input_value(2),
                                                                                          q_rope->input_value(3),
-                                                                                         k_rope->input_value(3)},
+                                                                                         k_rope->input_value(3),
+                                                                                         transposed_scales(fc->input_value(3))},
                                                                        q_heads,
                                                                        kv_heads,
                                                                        head_size,
@@ -258,7 +273,11 @@ bool FuseDecoderPostAttn::run_on_model(const std::shared_ptr<ov::Model>& model) 
                                                                                            up_fc->input_value(1),
                                                                                            up_fc->input_value(3),
                                                                                            down_fc->input_value(1),
-                                                                                           down_fc->input_value(3)},
+                                                                                           down_fc->input_value(3),
+                                                                                           transposed_scales(o_fc->input_value(3)),
+                                                                                           transposed_scales(gate_fc->input_value(3)),
+                                                                                           transposed_scales(up_fc->input_value(3)),
+                                                                                           transposed_scales(down_fc->input_value(3))},
                                                                          static_cast<float>(rms->get_epsilon()));
         post->set_friendly_name(add_1->get_friendly_name());
         ov::copy_runtime_info({o_fc, add, rms, gate_fc, up_fc, swish, mul, down_fc, add_1}, post);

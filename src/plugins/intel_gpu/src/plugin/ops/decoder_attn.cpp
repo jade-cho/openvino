@@ -16,7 +16,7 @@ using ov::intel_gpu::op::DecoderPreAttn;
 namespace ov::intel_gpu {
 
 static void CreateDecoderPreAttnOp(ProgramBuilder& p, const std::shared_ptr<op::DecoderPreAttn>& op) {
-    validate_inputs_count(op, {8});
+    validate_inputs_count(op, {9});
     cldnn::decoder_pre_attn prim(layer_type_name_ID(op),
                                  p.GetInputInfo(op),
                                  op->get_q_heads(),
@@ -30,7 +30,7 @@ static void CreateDecoderPreAttnOp(ProgramBuilder& p, const std::shared_ptr<op::
 }
 
 static void CreateDecoderPostAttnOp(ProgramBuilder& p, const std::shared_ptr<op::DecoderPostAttn>& op) {
-    validate_inputs_count(op, {11});
+    validate_inputs_count(op, {15});
     cldnn::decoder_post_attn prim(layer_type_name_ID(op), p.GetInputInfo(op), op->get_epsilon());
     prim.output_data_types = get_output_data_types(op);
     p.add_primitive(*op, prim);
