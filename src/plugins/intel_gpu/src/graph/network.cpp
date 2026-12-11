@@ -286,6 +286,7 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
     configure_primitives_second_output();
     build_insts_deps();
     build_exec_order();
+    build_run_order();
     validate_primitives();
     preallocate_shape_info_buffers();
     add_default_output_chains();
@@ -940,6 +941,58 @@ void network::build_exec_order() {
     }
 }
 
+void network::build_run_order() {
+    _run_order.clear();
+    _run_order.reserve(_exec_order.size());
+    // Megakernel PoC: OV_GPU_NO_LAZY_INPUTS=1 keeps the inputs first (A/B).
+    static const bool keep_inputs_first = [] {
+        const char* v = std::getenv("OV_GPU_NO_LAZY_INPUTS");
+        return v != nullptr && std::string(v) == "1";
+    }();
+    if (keep_inputs_first) {
+        _run_order.assign(_exec_order.begin(), _exec_order.end());
+        return;
+    }
+    // Inputs feeding a primitive that may be optimized out at runtime, or a predecessor of a concatenation (an
+    // in-place concat updates the shapes of all its predecessors before the first of them runs), keep their place.
+    const auto can_defer = [](const primitive_inst& inst) {
+        const auto& users = inst.get_node().get_users();
+        return !users.empty() && std::all_of(users.begin(), users.end(), [](const program_node* user) {
+                   const auto& next = user->get_users();
+                   return !user->is_type<concatenation>() && !user->can_be_optimized() && !user->is_runtime_skippable() &&
+                          std::none_of(next.begin(), next.end(), [](const program_node* n) {
+                              return n->is_type<concatenation>();
+                          });
+               });
+    };
+    std::unordered_set<const primitive_inst*> pending;
+    for (const auto& inst : _exec_order) {
+        if (inst->is_input() && can_defer(*inst)) {
+            pending.insert(inst.get());
+        }
+    }
+    const auto place_pending_deps = [&](const primitive_inst& inst) {
+        for (const auto& dep : inst.dependencies()) {
+            if (pending.erase(dep.first) > 0) {
+                _run_order.push_back(_primitives.at(dep.first->id()));
+            }
+        }
+    };
+    for (const auto& inst : _exec_order) {
+        if (pending.count(inst.get()) > 0) {
+            continue;
+        }
+        place_pending_deps(*inst);
+        _run_order.push_back(inst);
+    }
+    // Inputs without a user in the execution order still run, at the end.
+    for (const auto& inst : _exec_order) {
+        if (pending.count(inst.get()) > 0) {
+            _run_order.push_back(inst);
+        }
+    }
+}
+
 bool network::contains_state(const std::string& variable_id) {
     auto it = _state_initializers.find(variable_id);
     return it != _state_initializers.end();
@@ -1160,7 +1213,7 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         const size_t flush_frequency = needs_flushing ? 16 : 0;
         size_t executed_prims = 0;
 
-        for (auto& inst : _exec_order) {
+        for (auto& inst : (is_recording ? std::vector<std::shared_ptr<primitive_inst>>(_exec_order.begin(), _exec_order.end()) : _run_order)) {
             NODE_DEBUG(*inst);
             OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::intel_gpu_op, openvino::itt::handle(inst->id()));
 
