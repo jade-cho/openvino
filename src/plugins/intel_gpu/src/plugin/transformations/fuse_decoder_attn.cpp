@@ -4,7 +4,10 @@
 
 #include "fuse_decoder_attn.hpp"
 
+#include <array>
+#include <cstdlib>
 #include <iostream>
+#include <string>
 
 #include "fuse_rms_rope.hpp"
 #include "intel_gpu/op/decoder_attn.hpp"
@@ -14,6 +17,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/swish.hpp"
@@ -111,6 +115,36 @@ ov::Output<ov::Node> transposed_scales(const ov::Output<ov::Node>& scales) {
     return std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{shape[1], shape[0]}, dst);
 }
 
+// The decode kernel also writes the new token into the KV cache when the cache is the 4-bit layout it knows
+// (block 16, K by channel: [blocks, kv_heads, 16 / 2 + 4, D] bytes; V by token: [blocks, kv_heads, 16, D / 2 + 4] bytes)
+// and a head is one work-group. OV_GPU_MK_KV=0 keeps the update in paged attention.
+bool kv_update_fusable(const std::shared_ptr<ov::op::PagedAttentionExtension>& pa, size_t kv_heads, size_t head_size) {
+    if (const char* v = std::getenv("OV_GPU_MK_KV"); v != nullptr && std::string(v) == "0") {
+        return false;
+    }
+    if (const char* v = std::getenv("OV_GPU_MK_PRE_SPLIT"); v != nullptr && *v != '\0' && std::string(v) != "1") {
+        return false;
+    }
+    // A 4-bit cache is stored as 8-bit elements (two values per byte); the shapes below single it out.
+    const auto is_u4 = [](const ov::element::Type& t) {
+        return t == ov::element::u8 || t == ov::element::i8;
+    };
+    // Cache rotation runs before the update in paged attention, so it must stay there.
+    if (pa->get_input_size() > 14 && ov::is_type<ov::op::v0::Parameter>(pa->get_input_node_ptr(14)) && pa->get_input_partial_shape(14).is_dynamic()) {
+        return false;
+    }
+    const auto& k = pa->get_input_partial_shape(3);
+    const auto& v = pa->get_input_partial_shape(4);
+    const auto dims_are = [](const ov::PartialShape& ps, std::array<int64_t, 3> d) {
+        return ps.rank().is_static() && ps.size() == 4 && ps[1].is_static() && ps[2].is_static() && ps[3].is_static() &&
+               ps[1].get_length() == d[0] && ps[2].get_length() == d[1] && ps[3].get_length() == d[2];
+    };
+    const auto kvh = static_cast<int64_t>(kv_heads);
+    const auto d = static_cast<int64_t>(head_size);
+    return is_u4(pa->get_input_element_type(3)) && is_u4(pa->get_input_element_type(4)) && dims_are(k, {kvh, 16 / 2 + 4, d}) &&
+           dims_are(v, {kvh, 16, d / 2 + 4});
+}
+
 ov::Output<ov::Node> other_input(const std::shared_ptr<ov::Node>& add, const ov::Node* known) {
     return add->get_input_node_ptr(0) == known ? add->input_value(1) : add->input_value(0);
 }
@@ -119,6 +153,7 @@ ov::Output<ov::Node> other_input(const std::shared_ptr<ov::Node>& add, const ov:
 
 bool FuseDecoderPreAttn::run_on_model(const std::shared_ptr<ov::Model>& model) {
     size_t fused = 0;
+    size_t fused_kv = 0;
     for (const auto& node : model->get_ordered_ops()) {
         auto pa = ov::as_type_ptr<ov::op::PagedAttentionExtension>(node);
         if (!pa) {
@@ -162,15 +197,24 @@ bool FuseDecoderPreAttn::run_on_model(const std::shared_ptr<ov::Model>& model) {
             continue;
         }
 
-        auto pre = std::make_shared<ov::intel_gpu::op::DecoderPreAttn>(ov::OutputVector{rms->input_value(0),
-                                                                                         rms->input_value(1),
-                                                                                         fc->input_value(1),
-                                                                                         fc->input_value(3),
-                                                                                         q_rope->input_value(1),
-                                                                                         q_rope->input_value(2),
-                                                                                         q_rope->input_value(3),
-                                                                                         k_rope->input_value(3),
-                                                                                         transposed_scales(fc->input_value(3))},
+        ov::OutputVector args{rms->input_value(0),
+                              rms->input_value(1),
+                              fc->input_value(1),
+                              fc->input_value(3),
+                              q_rope->input_value(1),
+                              q_rope->input_value(2),
+                              q_rope->input_value(3),
+                              k_rope->input_value(3),
+                              transposed_scales(fc->input_value(3))};
+        const bool fuse_kv = kv_update_fusable(pa, kv_heads, head_size);
+        if (fuse_kv) {
+            // key_cache, value_cache, past_lens, block_indices, block_indices_begins
+            for (size_t i : {3, 4, 5, 7, 8}) {
+                args.push_back(pa->input_value(i));
+            }
+            pa->get_rt_info()["mk_kv_update_in_decode"] = true;
+        }
+        auto pre = std::make_shared<ov::intel_gpu::op::DecoderPreAttn>(args,
                                                                        q_heads,
                                                                        kv_heads,
                                                                        head_size,
@@ -182,8 +226,9 @@ bool FuseDecoderPreAttn::run_on_model(const std::shared_ptr<ov::Model>& model) {
             pa->input(i).replace_source_output(pre->output(i));
         }
         fused++;
+        fused_kv += fuse_kv ? 1 : 0;
     }
-    std::cout << "[MK] FuseDecoderPreAttn: " << fused << std::endl;
+    std::cout << "[MK] FuseDecoderPreAttn: " << fused << " (kv update fused: " << fused_kv << ")" << std::endl;
     return fused > 0;
 }
 

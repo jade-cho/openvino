@@ -99,6 +99,16 @@ protected:
         jit.make("MK_SPLIT", pre_attn_split());
         jit.make("MK_X2", m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0);  // residual int8 activations
         jit.make("MK_SPIN_MAX", env_size("OV_GPU_MK_SPIN_MAX", 1U << 24));
+        // Inputs 9..13 (key_cache, value_cache, past_lens, block_indices, block_indices_begins): the decode kernel
+        // also writes the token into the 4-bit paged KV cache (see FuseDecoderPreAttn).
+        const bool kv = m_tb == 1 && params.input_layouts.size() == 14;
+        jit.make("MK_KV", kv ? 1 : 0);
+        if (kv) {
+            OPENVINO_ASSERT(pre_attn_split() == 1, "[GPU] MK: the fused KV update needs one work-group per head");
+            jit.make("MK_KV_BLOCK", 16);
+            jit.make("MK_KV_KPAGE", desc->head_size * (16 / 2 + 4));  // bytes of one head's K page
+            jit.make("MK_KV_VROW", desc->head_size / 2 + 4);           // bytes of one V page row (data + scale/zp)
+        }
         return jit;
     }
 
@@ -112,6 +122,11 @@ protected:
         }
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 3});
         args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
+        if (m_tb == 1 && params.input_layouts.size() == 14) {
+            for (uint32_t i = 9; i < 14; i++) {
+                args.push_back({ArgumentDescriptor::Types::INPUT, i});
+            }
+        }
         return args;
     }
 

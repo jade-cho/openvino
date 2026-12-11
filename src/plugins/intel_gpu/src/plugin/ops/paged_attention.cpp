@@ -126,6 +126,7 @@ static void CreatePagedAttentionExtensionOp(ProgramBuilder& p, const std::shared
     }
     prim.is_key_by_channel = p.get_config().get_key_cache_quant_mode() == ov::internal::CacheQuantMode::BY_CHANNEL;
     prim.write_kv_cache = op->get_write_kv_cache();
+    prim.kv_update_in_decode_mk = op->get_rt_info().count("mk_kv_update_in_decode") > 0;
     prim.num_outputs = 1;
 
     if (op->get_output_size() > 1) {

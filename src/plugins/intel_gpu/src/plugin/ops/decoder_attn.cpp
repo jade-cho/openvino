@@ -16,7 +16,7 @@ using ov::intel_gpu::op::DecoderPreAttn;
 namespace ov::intel_gpu {
 
 static void CreateDecoderPreAttnOp(ProgramBuilder& p, const std::shared_ptr<op::DecoderPreAttn>& op) {
-    validate_inputs_count(op, {9});
+    validate_inputs_count(op, {9, 14});
     cldnn::decoder_pre_attn prim(layer_type_name_ID(op),
                                  p.GetInputInfo(op),
                                  op->get_q_heads(),

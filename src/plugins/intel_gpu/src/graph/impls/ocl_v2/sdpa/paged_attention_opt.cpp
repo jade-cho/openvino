@@ -1978,7 +1978,10 @@ public:
         assert(rt_params != nullptr);
         prepare_internal_buffers(static_cast<paged_attention_inst&>(instance), rt_params->stage, rt_params->use_sdpa_ocl, rt_params->query_block_size);
         std::vector<event::ptr> res_event = events;
-        if (desc->write_kv_cache) {
+        // Megakernel PoC: decoder_pre_attn (one token) already wrote this step's K/V into the cache.
+        const bool kv_written_by_mk = desc->kv_update_in_decode_mk && rt_params->stage == PagedAttentionStage::GENERATE &&
+                                      params.get_input_layout(PagedAttentionInputIdx::QUERY).get_shape()[0] == 1;
+        if (desc->write_kv_cache && !kv_written_by_mk) {
             if (has_rotated_blocks) {
                 const auto& rotated_block_indices_input = params.get_input_layout(PagedAttentionInputIdx::ROTATED_BLOCK_INDICES);
                 if (rotated_block_indices_input.get_partial_shape()[0].get_length() > 0) {
