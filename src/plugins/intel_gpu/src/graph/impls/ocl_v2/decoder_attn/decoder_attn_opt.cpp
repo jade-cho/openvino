@@ -98,6 +98,7 @@ protected:
         jit.make("MK_KS", env_size("OV_GPU_MK_PRE_KS", 2));  // sub-groups per 16-row tile
         jit.make("MK_SPLIT", pre_attn_split());
         jit.make("MK_X2", m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0);  // residual int8 activations
+        jit.make("MK_QFAST", m_tb == 1 ? env_size("OV_GPU_MK_QFAST", 1) : 0);  // one-pass rms + quantization
         jit.make("MK_SPIN_MAX", env_size("OV_GPU_MK_SPIN_MAX", 1U << 24));
         // Inputs 9..13 (key_cache, value_cache, past_lens, block_indices, block_indices_begins): the decode kernel
         // also writes the token into the 4-bit paged KV cache (see FuseDecoderPreAttn).
@@ -168,7 +169,12 @@ protected:
         jit.make("MK_KS_O", env_size("OV_GPU_MK_KS_O", 16));
         jit.make("MK_KS_GU", env_size("OV_GPU_MK_KS_GU", 8));
         jit.make("MK_KS_D", env_size("OV_GPU_MK_KS_D", 16));
-        jit.make("MK_X2", m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0);  // residual int8 activations
+        const size_t x2 = m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0;
+        const size_t qfast = m_tb == 1 ? env_size("OV_GPU_MK_QFAST", 1) : 0;
+        jit.make("MK_X2", x2);  // residual int8 activations
+        jit.make("MK_QFAST", qfast);  // one-pass rms + quantization
+        // o / down with all sub-groups on a tile: activations quantized in registers
+        jit.make("MK_QREG", qfast && x2 ? env_size("OV_GPU_MK_QREG", 1) : 0);
         return jit;
     }
 

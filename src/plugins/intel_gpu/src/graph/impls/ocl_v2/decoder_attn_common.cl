@@ -100,6 +100,138 @@ inline void FUNC(mk_quant_to_local)(const __global half* src, int k, int tb, con
     barrier(CLK_LOCAL_MEM_FENCE);
 }
 
+#ifndef MK_QFAST
+#define MK_QFAST 0
+#endif
+#if MK_QFAST
+#define MK_QR 5  // max 128 groups per sub-group held in registers: k <= MK_QR * 128 * MK_SG
+#define MK_NR(k) (((k) / 128 + MK_SG - 1) / MK_SG)
+// One token: mk_quant_to_local with all loads issued up front. With gamma the RMS norm of src is
+// computed from the same registers (rms + quant in one pass over src). nr = MK_NR(k), a compile time
+// constant so the unused rounds fold away. Rounding without saturation: |v / sc| <= 127 and
+// |residual * 254 / sc| <= 127. Ends with a work-group barrier.
+inline void FUNC(mk_quant1_to_local)(const __global half* src, int k, int nr, const __global half* gamma, float eps, __local char* xq,
+                                     __local float* xsc, __local float* tmp) {
+    const int lane = get_sub_group_local_id();
+    const int sg = get_sub_group_id();
+    const int ng = k / 128;
+    float8 v[MK_QR];
+    __attribute__((opencl_unroll_hint)) for (int r = 0; r < MK_QR; ++r) {
+        const int g = sg + r * MK_SG;
+        v[r] = r < nr ? convert_float8(vload8(0, src + min(g, ng - 1) * 128 + lane * 8)) : (float8)(0.0f);
+    }
+    if (gamma) {
+        float8 gm[MK_QR];
+        float ss = 0.0f;
+        __attribute__((opencl_unroll_hint)) for (int r = 0; r < MK_QR; ++r) {
+            const int g = sg + r * MK_SG;
+            gm[r] = r < nr ? convert_float8(vload8(0, gamma + min(g, ng - 1) * 128 + lane * 8)) : (float8)(0.0f);
+            ss += r < nr && g < ng ? dot(v[r].lo, v[r].lo) + dot(v[r].hi, v[r].hi) : 0.0f;
+        }
+        const float rr = rsqrt(FUNC_CALL(mk_wg_sum)(ss, tmp) / k + eps);
+        __attribute__((opencl_unroll_hint)) for (int r = 0; r < MK_QR; ++r) {
+            v[r] *= rr * gm[r];
+        }
+    }
+    __attribute__((opencl_unroll_hint)) for (int r = 0; r < MK_QR; ++r) {
+        const int g = sg + r * MK_SG;
+        if (r < nr && g < ng) {
+            const int o = g * 128 + lane * 8;
+            float m;
+            if (!gamma) {
+                // exact: the max of |x| over f16 inputs
+                const half8 a = fabs(convert_half8(v[r]));
+                const half4 a4 = fmax(a.lo, a.hi);
+                const half2 a2 = fmax(a4.lo, a4.hi);
+                m = (float)fmax(a2.s0, a2.s1);
+            } else {
+                const float8 a = fabs(v[r]);
+                m = fmax(fmax(fmax(a.s0, a.s1), fmax(a.s2, a.s3)), fmax(fmax(a.s4, a.s5), fmax(a.s6, a.s7)));
+            }
+            m = sub_group_reduce_max(m);
+            const float sc = m > 0.0f ? m / 127.0f : 1.0f;
+            const float inv = m > 0.0f ? 127.0f / m : 1.0f;
+            const float8 f1 = rint(v[r] * inv);
+            vstore8(convert_char8(convert_int8(f1)), 0, xq + o);
+#if MK_X2
+            vstore8(convert_char8(convert_int8(rint(mad(f1, -sc, v[r]) * (254.0f * inv)))), 0, xq + k + o);
+#endif
+            if (lane == 0) {
+                xsc[g] = sc;
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+#endif
+
+#ifndef MK_QREG
+#define MK_QREG 0
+#endif
+#if MK_QREG
+#if !MK_QFAST || MK_TB != 1 || !MK_X2
+#error "MK_QREG needs MK_QFAST, MK_TB == 1 and MK_X2"
+#endif
+// Decode phase whose tiles are split over all MK_SG sub-groups (ks == MK_SG): sub-group sg only
+// needs the 128 groups g = sg + r * MK_SG, so it quantizes them itself straight into DPAS A operands
+// in registers (no local memory, no barrier). Lane l of K32 step s holds elements 32 s + 2 l, + 1.
+// aq[r * 4 + s] = (q1 pair, q2 pair), xs[r] = scale. nr = groups per sub-group (compile time).
+inline void FUNC(mk_quant1_reg)(const __global half* src, int k, int nr, short2* aq, float* xs) {
+    const int lane = get_sub_group_local_id();
+    const int sg = get_sub_group_id();
+    const int ng = k / 128;
+    float2 v[MK_QR * 4];
+    __attribute__((opencl_unroll_hint)) for (int r = 0; r < MK_QR; ++r) {
+        if (r < nr) {
+            const int g = min(sg + r * MK_SG, ng - 1);
+            for (int s = 0; s < 4; ++s) {
+                v[r * 4 + s] = convert_float2(vload2(0, src + g * 128 + s * 32 + lane * 2));
+            }
+        }
+    }
+    __attribute__((opencl_unroll_hint)) for (int r = 0; r < MK_QR; ++r) {
+        if (r < nr) {
+            const float2 a = fmax(fmax(fabs(v[r * 4]), fabs(v[r * 4 + 1])), fmax(fabs(v[r * 4 + 2]), fabs(v[r * 4 + 3])));
+            const float m = sub_group_reduce_max(fmax(a.x, a.y));
+            const float inv = m > 0.0f ? 127.0f / m : 1.0f;
+            const float sc = m > 0.0f ? m / 127.0f : 1.0f;
+            xs[r] = sc;
+            for (int s = 0; s < 4; ++s) {
+                const float2 f1 = rint(v[r * 4 + s] * inv);
+                const float2 f2 = rint(mad(f1, -sc, v[r * 4 + s]) * (254.0f * inv));
+                aq[r * 4 + s] = (short2)(as_short(convert_char2(convert_int2(f1))), as_short(convert_char2(convert_int2(f2))));
+            }
+        }
+    }
+}
+
+inline void FUNC(mk_tile_dot_reg)(float* acc, const __global uchar* w, const __global half* s, int k, int r0, int nr,
+                                  const short2* aq, const float* xs) {
+    const int n = r0 + get_sub_group_local_id();
+    const __global uint* wr = (const __global uint*)(w + (size_t)n * (k / 2));
+    const __global half* sr = s + (size_t)n * (k / 128);
+    const int ng = k / 128;
+    __attribute__((opencl_unroll_hint)) for (int r = 0; r < MK_QR; ++r) {
+        const int g = get_sub_group_id() + r * MK_SG;
+        if (r < nr && g < ng) {
+            const uint16 b = vload16(0, wr + g * 16);
+            const float ws = sr[g];
+            int8 c = (int8)(0);
+            short8 a = (short8)(0);
+            a.s01 = aq[r * 4];
+            c = intel_sub_group_i8_i4_matrix_mad_k32(a, as_int4(b.s0123), c);
+            a.s01 = aq[r * 4 + 1];
+            c = intel_sub_group_i8_i4_matrix_mad_k32(a, as_int4(b.s4567), c);
+            a.s01 = aq[r * 4 + 2];
+            c = intel_sub_group_i8_i4_matrix_mad_k32(a, as_int4(b.s89ab), c);
+            a.s01 = aq[r * 4 + 3];
+            c = intel_sub_group_i8_i4_matrix_mad_k32(a, as_int4(b.scdef), c);
+            acc[0] += ((float)c.s0 + (float)c.s1 * (1.0f / 254.0f)) * ws * xs[r];
+        }
+    }
+}
+#endif
+
 // A operand of one K32 step: row t = token t holds int8 pair (k0 + 2 l, k0 + 2 l + 1) in lane l.
 inline short8 FUNC(mk_load_a)(const __local char* xq, int k, int k0) {
     const __local ushort* p = (const __local ushort*)(xq + k0) + get_sub_group_local_id();

@@ -5,6 +5,19 @@
 #include "decoder_attn_common.cl"
 
 
+#if MK_TSTAMP
+ulong __attribute__((overloadable)) intel_get_cycle_counter(void);
+// debug: per work-group cycle stamps [wg][8] = start, o done, after barrier 1, gate/up done, after barrier 2, end,
+// gate/up prologue done, down prologue done
+#define MK_TS(i)                                                             \
+    barrier(CLK_LOCAL_MEM_FENCE);                                            \
+    if (get_local_id(0) == 0) {                                              \
+        ts[get_group_id(0) * 8 + (i)] = intel_get_cycle_counter();            \
+    }
+#else
+#define MK_TS(i)
+#endif
+
 #ifndef MK_PHASE_MASK
 #define MK_PHASE_MASK 7  // debug: bit i runs phase i + 1
 #endif
@@ -77,7 +90,11 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
                               __global half* out,             // [T, H]
                               __global int* bar,              // grid barrier state
                               __global half* act,             // [T, F]
-                              int ntok) {
+                              int ntok
+#if MK_TSTAMP
+                              , __global ulong* ts
+#endif
+                              ) {
     __local char xq[MK_TB * MK_F * (1 + MK_X2) + MK_SLM_PAD];
     __local float xsc[MK_TB * (MK_F / 128)];
     __local float red[2 * MK_SG * MK_TB * 16];
@@ -94,20 +111,33 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
     const int tstride = get_num_groups(0) * (MK_SG / (ks));  \
     const int wg_tile0 = get_group_id(0) * (MK_SG / (ks));
 
+    MK_TS(0)
     // 1. o_proj + residual
     {
     MK_PHASE_SPLIT(MK_KS_O)
     FUNC_CALL(mk_prefetch_tile)(o_w, MK_A, MK_H, tile0, ki, MK_KS_O, 1);
     for (int t0 = 0; t0 < ntok * (MK_PHASE_MASK & 1); t0 += MK_TB) {
         const int tb = min(MK_TB, ntok - t0);
+#if MK_QREG && MK_KS_O == MK_SG
+        short2 aq[MK_QR * 4];
+        float xs[MK_QR];
+        FUNC_CALL(mk_quant1_reg)(attn + (size_t)t0 * MK_A, MK_A, MK_NR(MK_A), aq, xs);
+#elif MK_QFAST && MK_TB == 1
+        FUNC_CALL(mk_quant1_to_local)(attn + (size_t)t0 * MK_A, MK_A, MK_NR(MK_A), 0, 0.0f, xq, xsc, tmp);
+#else
         FUNC_CALL(mk_quant_to_local)(attn + (size_t)t0 * MK_A, MK_A, tb, 0, rr, xq, xsc);
+#endif
         for (int base = wg_tile0, tile = tile0; base < MK_H / 16; base += tstride, tile += tstride) {
             float acc[MK_TB];
             for (int t = 0; t < MK_TB; ++t) {
                 acc[t] = 0.0f;
             }
             if (tile < MK_H / 16) {
+#if MK_QREG && MK_KS_O == MK_SG
+                FUNC_CALL(mk_tile_dot_reg)(acc, o_w, o_s, MK_A, tile * 16, MK_NR(MK_A), aq, xs);
+#else
                 FUNC_CALL(mk_tile_dot)(acc, o_w, o_s, MK_A, tile * 16, ki, MK_KS_O, xq, xsc);
+#endif
             }
             FUNC_CALL(mk_tile_reduce)(acc, red, MK_KS_O);
             if (ki == 0 && tile < MK_H / 16) {
@@ -125,15 +155,22 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
         FUNC_CALL(mk_prefetch_tile)(g_w, MK_H, MK_F, tile0, ki, MK_KS_GU, 2);
         FUNC_CALL(mk_prefetch_tile)(u_w, MK_H, MK_F, tile0, ki, MK_KS_GU, 2);
     }
+    MK_TS(1)
     FUNC_CALL(mk_grid_barrier)(bar);
+    MK_TS(2)
 
     // 2. RMSNorm + gate/up + SwiGLU
     {
     MK_PHASE_SPLIT(MK_KS_GU)
     for (int t0 = 0; t0 < ntok * ((MK_PHASE_MASK >> 1) & 1); t0 += MK_TB) {
         const int tb = min(MK_TB, ntok - t0);
+#if MK_QFAST && MK_TB == 1
+        FUNC_CALL(mk_quant1_to_local)(out + (size_t)t0 * MK_H, MK_H, MK_NR(MK_H), ln_gamma, MK_EPS, xq, xsc, tmp);
+#else
         FUNC_CALL(mk_rms_factor)(out + (size_t)t0 * MK_H, MK_H, tb, MK_EPS, rr, tmp);
         FUNC_CALL(mk_quant_to_local)(out + (size_t)t0 * MK_H, MK_H, tb, ln_gamma, rr, xq, xsc);
+#endif
+        MK_TS(6)
         for (int base = wg_tile0, tile = tile0; base < MK_F / 16; base += tstride, tile += tstride) {
             float acc_g[MK_TB];
             float acc_u[MK_TB];
@@ -165,21 +202,36 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
         const int tile0 = get_group_id(0) * (MK_SG / MK_KS_D) + sg / MK_KS_D;
         FUNC_CALL(mk_prefetch_tile)(d_w, MK_F, MK_H, tile0, ki, MK_KS_D, 4);
     }
+    MK_TS(3)
     FUNC_CALL(mk_grid_barrier)(bar);
+    MK_TS(4)
 
     // 3. down_proj + residual
     {
     MK_PHASE_SPLIT(MK_KS_D)
     for (int t0 = 0; t0 < ntok * ((MK_PHASE_MASK >> 2) & 1); t0 += MK_TB) {
         const int tb = min(MK_TB, ntok - t0);
+#if MK_QREG && MK_KS_D == MK_SG
+        short2 aq[MK_QR * 4];
+        float xs[MK_QR];
+        FUNC_CALL(mk_quant1_reg)(act + (size_t)t0 * MK_F, MK_F, MK_NR(MK_F), aq, xs);
+#elif MK_QFAST && MK_TB == 1
+        FUNC_CALL(mk_quant1_to_local)(act + (size_t)t0 * MK_F, MK_F, MK_NR(MK_F), 0, 0.0f, xq, xsc, tmp);
+#else
         FUNC_CALL(mk_quant_to_local)(act + (size_t)t0 * MK_F, MK_F, tb, 0, rr, xq, xsc);
+#endif
+        MK_TS(7)
         for (int base = wg_tile0, tile = tile0; base < MK_H / 16; base += tstride, tile += tstride) {
             float acc[MK_TB];
             for (int t = 0; t < MK_TB; ++t) {
                 acc[t] = 0.0f;
             }
             if (tile < MK_H / 16) {
+#if MK_QREG && MK_KS_D == MK_SG
+                FUNC_CALL(mk_tile_dot_reg)(acc, d_w, d_s, MK_F, tile * 16, MK_NR(MK_F), aq, xs);
+#else
                 FUNC_CALL(mk_tile_dot)(acc, d_w, d_s, MK_F, tile * 16, ki, MK_KS_D, xq, xsc);
+#endif
             }
             FUNC_CALL(mk_tile_reduce)(acc, red, MK_KS_D);
             if (ki == 0 && tile < MK_H / 16) {
@@ -192,4 +244,5 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     }
+    MK_TS(5)
 }

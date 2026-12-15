@@ -219,8 +219,12 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
     }
 #endif
 
+#if MK_QFAST
+    FUNC_CALL(mk_quant1_to_local)(hidden, MK_H, MK_NR(MK_H), ln_gamma, MK_EPS, xq, xsc, tmp);
+#else
     FUNC_CALL(mk_rms_factor)(hidden, MK_H, 1, MK_EPS, rr, tmp);
     FUNC_CALL(mk_quant_to_local)(hidden, MK_H, 1, ln_gamma, rr, xq, xsc);
+#endif
 
     for (int lt = sg / MK_KS; lt < MK_HT; lt += MK_RB) {
         const int tile = (lt / MK_HH) * (MK_D / 32) + part * MK_HH + lt % MK_HH;
