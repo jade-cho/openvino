@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <set>
@@ -21,6 +22,7 @@
 #include "debug_helper.hpp"
 #include "deconvolution_inst.h"
 #include "fully_connected_inst.h"
+#include "decoder_attn_inst.h"
 #include "input_layout_inst.h"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/graph/program.hpp"
@@ -287,6 +289,7 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
     build_insts_deps();
     build_exec_order();
     build_run_order();
+    build_mk_rope_skip();
     validate_primitives();
     preallocate_shape_info_buffers();
     add_default_output_chains();
@@ -941,6 +944,53 @@ void network::build_exec_order() {
     }
 }
 
+void network::build_mk_rope_skip() {
+    _mk_rope_skip.clear();
+    _mk_rope_roots.clear();
+    // decoder_pre_attn with inv_freq (input 14) builds the cos / sin table itself in decode (FuseDecoderPreAttn).
+    const auto uses_only_as_table = [](const primitive_inst* user, const primitive_inst* inst) {
+        if (user->type() != decoder_pre_attn::type_id() || user->dependencies().size() != 15) {
+            return false;
+        }
+        const auto& deps = user->dependencies();
+        for (size_t i = 0; i < deps.size(); i++) {
+            if (deps[i].first == inst && i != 4 && i != 5) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto it = _exec_order.rbegin(); it != _exec_order.rend(); ++it) {
+            const primitive_inst* inst = it->get();
+            const auto& users = inst->get_user_insts();
+            if (_mk_rope_skip.count(inst) > 0 || inst->is_input() || inst->is_constant() || users.empty()) {
+                continue;
+            }
+            if (std::all_of(users.begin(), users.end(), [&](const primitive_inst* user) {
+                    return _mk_rope_skip.count(user) > 0 || uses_only_as_table(user, inst);
+                })) {
+                _mk_rope_skip.insert(inst);
+                changed = true;
+            }
+        }
+    }
+    for (const auto* inst : _mk_rope_skip) {
+        for (const auto& dep : inst->dependencies()) {
+            if (dep.first->type() == input_layout::type_id() && std::find(_mk_rope_roots.begin(), _mk_rope_roots.end(), dep.first) == _mk_rope_roots.end()) {
+                _mk_rope_roots.push_back(dep.first);
+            }
+        }
+    }
+    if (_mk_rope_roots.empty()) {
+        _mk_rope_skip.clear();
+    }
+    if (!_mk_rope_skip.empty()) {
+        std::cout << "[MK] RoPE table primitives skipped in decode: " << _mk_rope_skip.size() << std::endl;
+    }
+}
+
 void network::build_run_order() {
     _run_order.clear();
     _run_order.reserve(_exec_order.size());
@@ -1212,10 +1262,26 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         const bool needs_flushing = _is_dynamic;
         const size_t flush_frequency = needs_flushing ? 16 : 0;
         size_t executed_prims = 0;
+        // One token: the decoder_pre_attn kernels build the RoPE table. After a multi-token run the table runs once
+        // more, so the skipped primitives keep one-token layouts.
+        bool skip_rope = false;
+        if (!_mk_rope_skip.empty()) {
+            // The input memory set for this run: the input_layout updates its layout only when it is prepared.
+            const bool is_decode = std::all_of(_mk_rope_roots.begin(), _mk_rope_roots.end(), [](const primitive_inst* in) {
+                const auto mem = in->output_memory_ptr();
+                return mem != nullptr && mem->get_layout().is_static() && mem->get_layout().count() == 1;
+            });
+            skip_rope = is_decode && _mk_prev_decode;
+            _mk_prev_decode = is_decode;
+        }
 
         for (auto& inst : (is_recording ? std::vector<std::shared_ptr<primitive_inst>>(_exec_order.begin(), _exec_order.end()) : _run_order)) {
             NODE_DEBUG(*inst);
             OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::intel_gpu_op, openvino::itt::handle(inst->id()));
+
+            if (skip_rope && _mk_rope_skip.count(inst.get()) > 0) {
+                continue;
+            }
 
             inst->clear_events();
 

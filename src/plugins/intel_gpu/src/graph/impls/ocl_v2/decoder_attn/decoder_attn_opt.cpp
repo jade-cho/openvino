@@ -108,8 +108,10 @@ protected:
         jit.make("MK_SPIN_MAX", env_size("OV_GPU_MK_SPIN_MAX", 1U << 24));
         // Inputs 9..13 (key_cache, value_cache, past_lens, block_indices, block_indices_begins): the decode kernel
         // also writes the token into the 4-bit paged KV cache (see FuseDecoderPreAttn).
-        const bool kv = m_tb == 1 && params.input_layouts.size() == 14;
+        const bool kv = m_tb == 1 && params.input_layouts.size() >= 14;
         jit.make("MK_KV", kv ? 1 : 0);
+        // Input 14 (inv_freq [D / 2], f32): the decode kernel builds the RoPE cos / sin from the token position.
+        jit.make("MK_ROPE_IN", kv && params.input_layouts.size() == 15 ? 1 : 0);
         if (kv) {
             OPENVINO_ASSERT(pre_attn_split() == 1, "[GPU] MK: the fused KV update needs one work-group per head");
             jit.make("MK_KV_BLOCK", 16);
@@ -129,8 +131,8 @@ protected:
         }
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 3});
         args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
-        if (m_tb == 1 && params.input_layouts.size() == 14) {
-            for (uint32_t i = 9; i < 14; i++) {
+        if (m_tb == 1 && params.input_layouts.size() >= 14) {
+            for (uint32_t i = 9; i < params.input_layouts.size(); i++) {
                 args.push_back({ArgumentDescriptor::Types::INPUT, i});
             }
         }

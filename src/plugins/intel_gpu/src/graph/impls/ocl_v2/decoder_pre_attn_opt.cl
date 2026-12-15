@@ -208,6 +208,10 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
                              const __global int* block_indices,
                              const __global int* block_indices_begins
 #endif
+#if MK_ROPE_IN
+                             ,
+                             const __global float* inv_freq
+#endif
                              ) {
     __local char xq[MK_H * (1 + MK_X2)];
     __local float xsc[MK_H / 128];
@@ -304,8 +308,15 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
         const int pd = d < MK_D / 2 ? d + MK_D / 2 : d - MK_D / 2;
         const float n = v * r * (float)gamma[d];
         const float np = hv[pd] * r * (float)gamma[pd];
+#if MK_ROPE_IN
+        // Same as the graph's table: f32 position * inv_freq, f32 cos / sin, rounded to f16.
+        const float f = (float)past_lens[0] * inv_freq[d % (MK_D / 2)];
+        const float c = (float)(half)cos(f);
+        const float s = (float)(half)sin(f);
+#else
         const float c = cos_t[d];
         const float s = sin_t[d];
+#endif
         out[d] = (half)(d < MK_D / 2 ? n * c - np * s : n * c + np * s);
     }
 #if MK_KV

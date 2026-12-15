@@ -20,6 +20,7 @@
 #include <map>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <memory>
 #include <list>
@@ -256,6 +257,11 @@ private:
     bool _internal;
     bool _is_primary_stream;
     bool _is_dynamic = false;
+    // Megakernel: primitives that only build the RoPE cos / sin table of decoder_pre_attn kernels computing it
+    // themselves in decode, and the inputs telling the token count.
+    std::unordered_set<const primitive_inst*> _mk_rope_skip;
+    std::vector<const primitive_inst*> _mk_rope_roots;
+    bool _mk_prev_decode = false;
     bool _enable_profiling = false;
     bool _reset_arguments;
     bool _reuse_variable_mem = false;
@@ -302,6 +308,7 @@ private:
     void prepare_record_replay();
     void build_exec_order();
     void build_run_order();
+    void build_mk_rope_skip();
     void allocate_primitive_instance(program_node const& node);
     // A temporary instance of a node that may belong to another program, outside the execution order, and its removal.
     // Only propagate_constants runs such instances.
