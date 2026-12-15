@@ -415,6 +415,10 @@ KERNEL(sdpa_ocl_decode)(
     const uint total_partitions_num = get_num_groups(2);
 
     const uint seq_len = past_lens[seq_idx] + 1;
+#if PT_EARLY
+    // Independent of past_lens: read in the same round instead of after the early return below.
+    const uint base_block_index = block_indices_begins[seq_idx];
+#endif
     const uint total_blocks_num = CEIL_DIV(seq_len, PAGED_ATTENTION_BLOCK_SIZE);
 
     // ---- Sliding-window block skip: the host drops the fully-masked prefix before counting partitions
@@ -434,6 +438,13 @@ KERNEL(sdpa_ocl_decode)(
     // not seq_len.
     const uint effective_seq_len = seq_len - swa_start_token;
 
+#if PT_EARLY
+    // The page table read (see below) goes out before the early return and the Q reads, so its latency overlaps them.
+    const uint my_block = swa_start_block + partition_idx * CHUNKS + lane;
+    const uint my_page =
+        (lane < CHUNKS && my_block < total_blocks_num) ? (uint)block_indices[base_block_index + my_block] : 0u;
+#endif
+
     // Workgroup-uniform, so the whole workgroup leaves together and the barrier below is safe.
     if (partition_idx * SEQ_LEN_PARTITION_SIZE >= effective_blocks_num * PAGED_ATTENTION_BLOCK_SIZE) {
         return;
@@ -447,7 +458,9 @@ KERNEL(sdpa_ocl_decode)(
     const uint heads_this_wg = min((uint)(KV_HEADS_GROUP_SIZE - head_iter * Q_PER_WG), (uint)Q_PER_WG);
 #endif
 
+#if !PT_EARLY
     const uint base_block_index = block_indices_begins[seq_idx];
+#endif
 
     // ---- Q: Q_PER_WG heads x K_HEAD_SIZE values in registers, lane == head dim, with the scale folded in (as
     // pa_sdpa_opt does).
@@ -534,9 +547,11 @@ KERNEL(sdpa_ocl_decode)(
     // The partition's page table, one chunk (= page) per lane, read once and sub_group_broadcast where needed. A chunk
     // past the last block reads page 0 (always allocated) and its scores are masked below. Block index within the
     // SEQUENCE, so the window's skipped prefix is added back.
+#if !PT_EARLY
     const uint my_block = swa_start_block + partition_idx * CHUNKS + lane;
     const uint my_page =
         (lane < CHUNKS && my_block < total_blocks_num) ? (uint)block_indices[base_block_index + my_block] : 0u;
+#endif
 
     // The page stride is ADJUSTED_K_HEAD_SIZE * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE: the comp region widens the row for
     // BY_TOKEN and adds rows for BY_CHANNEL. The data row pitch is K_ROW_ELEMS in every case.

@@ -509,6 +509,11 @@ JitConstants SDPAOclDecodeGenerator::get_jit_constants(const RuntimeParams& para
     jit.make("SV_DIM_SGS", get_sv_dim_sgs(sg_per_wg, desc->v_head_size / c.sg, q.v_page_1d));
     jit.make("V_PAGE_1D", q.v_page_1d ? 1 : 0);
     jit.make("LASTWG_FINALIZE", lastwg_finalize(params) ? 1 : 0);
+    static const bool pt_early = [] {
+        const char* v = std::getenv("OV_GPU_PA_PT_EARLY");
+        return v == nullptr || std::string(v) != "0";
+    }();
+    jit.make("PT_EARLY", pt_early ? 1 : 0);
     jit.make("K_LANE_TILES", c.k_lane_tiles);
 
     // The low-register layout and the two S*V savings that ride with it, each where it applies.
