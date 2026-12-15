@@ -87,6 +87,8 @@ struct memory_user {
     size_t _unique_id;
     uint32_t _network_id;
     primitive_id _prim_id;
+    // Internal scratch buffer, dead once its primitive has run (see memory_pool::has_conflict).
+    bool _scratch = false;
 #ifdef GPU_DEBUG_CONFIG
     size_t _mem_size;
 
@@ -174,7 +176,7 @@ struct padded_pool_comparer {
 
 class memory_pool {
     memory_ptr alloc_memory(const layout& layout, allocation_type type, bool reset = true);
-    static bool has_conflict(const memory_set& /*mem_cand*/, const memory_restricter<uint32_t>& /*restrictions*/);
+    static bool has_conflict(const memory_set& /*mem_cand*/, const memory_restricter<uint32_t>& /*restrictions*/, bool scratch, size_t unique_id);
 
     std::multimap<uint64_t, memory_record> _non_padded_pool;
     std::map<layout, std::list<memory_record>, padded_pool_comparer> _padded_pool;
@@ -193,7 +195,8 @@ public:
                           allocation_type type,
                           bool reusable = true,
                           bool reset = true,
-                          bool is_dynamic = false);  // get from pool or create memory allocation
+                          bool is_dynamic = false,
+                          bool scratch = false);  // get from pool or create memory allocation
     memory_ptr get_memory(const layout& layout, allocation_type type, bool reset = true);
     memory_ptr get_from_non_padded_pool(const layout& layout,
                                         const primitive_id& prim_id,
@@ -202,13 +205,15 @@ public:
                                         const memory_restricter<uint32_t>& /*restrictions*/,
                                         allocation_type type,
                                         bool reset = true,
-                                        bool is_dynamic = false);
+                                        bool is_dynamic = false,
+                                        bool scratch = false);
     memory_ptr get_from_padded_pool(const layout& layout,
                                     const primitive_id& prim_id,
                                     size_t unique_id,
                                     uint32_t network_id,
                                     const memory_restricter<uint32_t>& restrictions,
-                                    allocation_type type);
+                                    allocation_type type,
+                                    bool scratch = false);
     void clear_pool_for_network(uint32_t network_id);
     void release_memory(memory* memory, const size_t& unique_id, primitive_id prim_id, uint32_t network_id);
 
