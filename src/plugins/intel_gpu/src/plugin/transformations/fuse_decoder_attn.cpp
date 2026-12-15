@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <utility>
 
 #include "fuse_rms_rope.hpp"
 #include "intel_gpu/op/decoder_attn.hpp"
@@ -136,31 +137,36 @@ ov::Output<ov::Node> skip_casts(ov::Output<ov::Node> out) {
     return out;
 }
 
-// cos / sin table of RotateHalf RoPE built as cos(concat(f, f)) with f = MatMul(inv_freq, positions), f32.
-// Returns inv_freq [D / 2] as an f32 constant so the decode kernel computes the table from the token position,
-// or nullptr when the table has another form.
-std::shared_ptr<ov::op::v0::Constant> rope_inv_freq(const ov::Output<ov::Node>& cos_in, const ov::Output<ov::Node>& sin_in, size_t head_size) {
+// cos / sin table of RotateHalf RoPE built as cos(concat(f, f)) with f = MatMul(inv_freq, positions), f32, where the
+// positions come from a rank-1 integer Parameter through casts / reshapes only. Returns inv_freq [D / 2] as an f32
+// constant and that Parameter, so the decode kernel computes the table from the token's own position id (not from
+// past_lens, which cache eviction or sparse attention make smaller), or {nullptr, {}} when the table has another form.
+std::pair<std::shared_ptr<ov::op::v0::Constant>, ov::Output<ov::Node>> rope_inv_freq(const ov::Output<ov::Node>& cos_in,
+                                                                                    const ov::Output<ov::Node>& sin_in,
+                                                                                    size_t head_size) {
     auto cos = ov::as_type_ptr<ov::op::v0::Cos>(skip_casts(cos_in).get_node_shared_ptr());
     auto sin = ov::as_type_ptr<ov::op::v0::Sin>(skip_casts(sin_in).get_node_shared_ptr());
     if (!cos || !sin || cos->input_value(0) != sin->input_value(0) || cos->get_input_element_type(0) != ov::element::f32) {
-        return nullptr;
+        return {};
     }
     auto concat = ov::as_type_ptr<ov::op::v0::Concat>(cos->get_input_node_shared_ptr(0));
     if (!concat || concat->get_input_size() != 2 || concat->input_value(0) != concat->input_value(1)) {
-        return nullptr;
+        return {};
     }
     auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(skip_casts(concat->input_value(0)).get_node_shared_ptr());
     if (!matmul || matmul->get_output_element_type(0) != ov::element::f32) {
-        return nullptr;
+        return {};
     }
     for (size_t i = 0; i < 2; i++) {
         auto c = ov::as_type_ptr<ov::op::v0::Constant>(skip_casts(matmul->input_value(i)).get_node_shared_ptr());
-        const auto& other = matmul->get_input_partial_shape(1 - i);
-        if (c && ov::shape_size(c->get_shape()) == head_size / 2 && other.is_dynamic()) {
-            return std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{head_size / 2}, c->cast_vector<float>());
+        const auto pos = skip_casts(matmul->input_value(1 - i));
+        const auto& pos_ps = pos.get_partial_shape();
+        if (c && ov::shape_size(c->get_shape()) == head_size / 2 && ov::is_type<ov::op::v0::Parameter>(pos.get_node()) &&
+            pos.get_element_type().is_integral_number() && pos_ps.rank().is_static() && pos_ps.size() == 1) {
+            return {std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{head_size / 2}, c->cast_vector<float>()), pos};
         }
     }
-    return nullptr;
+    return {};
 }
 
 bool kv_update_fusable(const std::shared_ptr<ov::op::PagedAttentionExtension>& pa, size_t kv_heads, size_t head_size) {
@@ -258,10 +264,11 @@ bool FuseDecoderPreAttn::run_on_model(const std::shared_ptr<ov::Model>& model) {
                 args.push_back(pa->input_value(i));
             }
             pa->get_rt_info()["mk_kv_update_in_decode"] = true;
-            // The decode kernel takes the token position from past_lens and computes the cos / sin table itself.
+            // The decode kernel takes the token position from position_ids and computes the cos / sin table itself.
             if (const char* e = std::getenv("OV_GPU_MK_ROPE"); !e || std::string(e) != "0") {
-                if (auto inv_freq = rope_inv_freq(q_rope->input_value(1), q_rope->input_value(2), head_size)) {
+                if (auto [inv_freq, positions] = rope_inv_freq(q_rope->input_value(1), q_rope->input_value(2), head_size); inv_freq) {
                     args.push_back(inv_freq);
+                    args.push_back(positions);
                 }
             }
         }

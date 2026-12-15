@@ -110,8 +110,13 @@ protected:
         // also writes the token into the 4-bit paged KV cache (see FuseDecoderPreAttn).
         const bool kv = m_tb == 1 && params.input_layouts.size() >= 14;
         jit.make("MK_KV", kv ? 1 : 0);
-        // Input 14 (inv_freq [D / 2], f32): the decode kernel builds the RoPE cos / sin from the token position.
-        jit.make("MK_ROPE_IN", kv && params.input_layouts.size() == 15 ? 1 : 0);
+        // Inputs 14, 15 (inv_freq [D / 2] f32, position_ids): the decode kernel builds the RoPE cos / sin from the token
+        // position.
+        const bool rope_in = kv && params.input_layouts.size() == 16;
+        jit.make("MK_ROPE_IN", rope_in ? 1 : 0);
+        if (rope_in) {
+            jit.make("MK_POS_TYPE", params.input_layouts[15].data_type == ov::element::i64 ? "long" : "int");
+        }
         if (kv) {
             OPENVINO_ASSERT(pre_attn_split() == 1, "[GPU] MK: the fused KV update needs one work-group per head");
             jit.make("MK_KV_BLOCK", 16);

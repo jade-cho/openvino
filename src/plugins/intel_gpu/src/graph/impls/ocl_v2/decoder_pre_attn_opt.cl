@@ -210,7 +210,8 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
 #endif
 #if MK_ROPE_IN
                              ,
-                             const __global float* inv_freq
+                             const __global float* inv_freq,
+                             const __global MK_POS_TYPE* position_ids
 #endif
                              ) {
     __local char xq[MK_H * (1 + MK_X2)];
@@ -310,7 +311,7 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
         const float np = hv[pd] * r * (float)gamma[pd];
 #if MK_ROPE_IN
         // Same as the graph's table: f32 position * inv_freq, f32 cos / sin, rounded to f16.
-        const float f = (float)past_lens[0] * inv_freq[d % (MK_D / 2)];
+        const float f = (float)position_ids[0] * inv_freq[d % (MK_D / 2)];
         const float c = (float)(half)cos(f);
         const float s = (float)(half)sin(f);
 #else

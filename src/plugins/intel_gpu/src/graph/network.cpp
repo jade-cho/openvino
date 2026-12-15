@@ -947,9 +947,9 @@ void network::build_exec_order() {
 void network::build_mk_rope_skip() {
     _mk_rope_skip.clear();
     _mk_rope_roots.clear();
-    // decoder_pre_attn with inv_freq (input 14) builds the cos / sin table itself in decode (FuseDecoderPreAttn).
+    // decoder_pre_attn with inv_freq and position_ids (inputs 14, 15) builds the cos / sin table itself in decode (FuseDecoderPreAttn).
     const auto uses_only_as_table = [](const primitive_inst* user, const primitive_inst* inst) {
-        if (user->type() != decoder_pre_attn::type_id() || user->dependencies().size() != 15) {
+        if (user->type() != decoder_pre_attn::type_id() || user->dependencies().size() != 16) {
             return false;
         }
         const auto& deps = user->dependencies();
