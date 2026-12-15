@@ -134,9 +134,9 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
             }
             if (tile < MK_H / 16) {
 #if MK_QREG && MK_KS_O == MK_SG
-                FUNC_CALL(mk_tile_dot_reg)(acc, o_w, o_s, MK_A, tile * 16, MK_NR(MK_A), aq, xs);
+                FUNC_CALL(mk_tile_dot_reg)(acc, o_w, o_s, MK_A, MK_H, tile * 16, MK_NR(MK_A), aq, xs);
 #else
-                FUNC_CALL(mk_tile_dot)(acc, o_w, o_s, MK_A, tile * 16, ki, MK_KS_O, xq, xsc);
+                FUNC_CALL(mk_tile_dot)(acc, o_w, o_s, MK_A, MK_H, tile * 16, ki, MK_KS_O, xq, xsc);
 #endif
             }
             FUNC_CALL(mk_tile_reduce)(acc, red, MK_KS_O);
@@ -179,8 +179,8 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
                 acc_u[t] = 0.0f;
             }
             if (tile < MK_F / 16) {
-                FUNC_CALL(mk_tile_dot)(acc_g, g_w, g_s, MK_H, tile * 16, ki, MK_KS_GU, xq, xsc);
-                FUNC_CALL(mk_tile_dot)(acc_u, u_w, u_s, MK_H, tile * 16, ki, MK_KS_GU, xq, xsc);
+                FUNC_CALL(mk_tile_dot)(acc_g, g_w, g_s, MK_H, MK_F, tile * 16, ki, MK_KS_GU, xq, xsc);
+                FUNC_CALL(mk_tile_dot)(acc_u, u_w, u_s, MK_H, MK_F, tile * 16, ki, MK_KS_GU, xq, xsc);
             }
 #if MK_RED2
             FUNC_CALL(mk_tile_reduce2)(acc_g, acc_u, red, MK_KS_GU);
@@ -228,9 +228,9 @@ KERNEL(decoder_post_attn_opt)(const __global half* attn,      // [T, A]
             }
             if (tile < MK_H / 16) {
 #if MK_QREG && MK_KS_D == MK_SG
-                FUNC_CALL(mk_tile_dot_reg)(acc, d_w, d_s, MK_F, tile * 16, MK_NR(MK_F), aq, xs);
+                FUNC_CALL(mk_tile_dot_reg)(acc, d_w, d_s, MK_F, MK_H, tile * 16, MK_NR(MK_F), aq, xs);
 #else
-                FUNC_CALL(mk_tile_dot)(acc, d_w, d_s, MK_F, tile * 16, ki, MK_KS_D, xq, xsc);
+                FUNC_CALL(mk_tile_dot)(acc, d_w, d_s, MK_F, MK_H, tile * 16, ki, MK_KS_D, xq, xsc);
 #endif
             }
             FUNC_CALL(mk_tile_reduce)(acc, red, MK_KS_D);

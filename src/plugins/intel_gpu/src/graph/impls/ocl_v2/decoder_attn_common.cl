@@ -209,17 +209,24 @@ inline void FUNC(mk_quant1_reg)(const __global half* src, int k, int nr, short2*
     }
 }
 
-inline void FUNC(mk_tile_dot_reg)(float* acc, const __global uchar* w, const __global half* s, int k, int r0, int nr,
+// Scale of row n, group g: [N, K / 128] -> s[n * K / 128 + g]; MK_ST [K / 128, N] -> s[g * N + n] (lanes read adjacent rows).
+inline void FUNC(mk_tile_dot_reg)(float* acc, const __global uchar* w, const __global half* s, int k, int nrows, int r0, int nr,
                                   const short2* aq, const float* xs) {
     const int n = r0 + get_sub_group_local_id();
     const __global uint* wr = (const __global uint*)(w + (size_t)n * (k / 2));
+#if MK_ST
+    const __global half* sr = s + n;
+    const int sstep = nrows;
+#else
     const __global half* sr = s + (size_t)n * (k / 128);
+    const int sstep = 1;
+#endif
     const int ng = k / 128;
     __attribute__((opencl_unroll_hint)) for (int r = 0; r < MK_QR; ++r) {
         const int g = get_sub_group_id() + r * MK_SG;
         if (r < nr && g < ng) {
             const uint16 b = vload16(0, wr + g * 16);
-            const float ws = sr[g];
+            const float ws = sr[g * sstep];
             int8 c = (int8)(0);
             short8 a = (short8)(0);
             a.s01 = aq[r * 4];
@@ -257,15 +264,21 @@ inline short8 FUNC(mk_load_a)(const __local char* xq, int k, int k0) {
 }
 
 // acc[t] += row (r0 + lane) . x[t] over the 128 groups g = ki, ki + ks, ... of k.
-inline void FUNC(mk_tile_dot)(float* acc, const __global uchar* w, const __global half* s, int k, int r0, int ki, int ks,
+inline void FUNC(mk_tile_dot)(float* acc, const __global uchar* w, const __global half* s, int k, int nrows, int r0, int ki, int ks,
                               const __local char* xq, const __local float* xsc) {
     const int n = r0 + get_sub_group_local_id();
     const __global uint* wr = (const __global uint*)(w + (size_t)n * (k / 2));
+#if MK_ST
+    const __global half* sr = s + n;
+    const int sstep = nrows;
+#else
     const __global half* sr = s + (size_t)n * (k / 128);
+    const int sstep = 1;
+#endif
     const int ng = k / 128;
     __attribute__((opencl_unroll_hint(MK_DOT_UNROLL))) for (int g = ki; g < ng; g += ks) {
         const uint16 b = vload16(0, wr + g * 16);
-        const float ws = sr[g];
+        const float ws = sr[g * sstep];
         int8 c = (int8)(0);
         c = intel_sub_group_i8_i4_matrix_mad_k32(FUNC_CALL(mk_load_a)(xq, k, g * 128), as_int4(b.s0123), c);
         c = intel_sub_group_i8_i4_matrix_mad_k32(FUNC_CALL(mk_load_a)(xq, k, g * 128 + 32), as_int4(b.s4567), c);

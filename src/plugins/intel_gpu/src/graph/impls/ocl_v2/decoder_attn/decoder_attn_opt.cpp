@@ -49,6 +49,11 @@ size_t cols(const RuntimeParams& params, size_t idx) {
     return params.get_input_layout(idx).get_shape()[1];
 }
 
+// Weight scales come as [N, K / 128] or, when the fusion shares the oneDNN copy, as [K / 128, N].
+int scales_transposed(const RuntimeParams& params) {
+    return rows(params, 3) != rows(params, 2) ? 1 : 0;
+}
+
 void set_token_scalar(KernelData& kd, size_t tokens) {
     kd.params.scalars.clear();
     scalar_desc desc;
@@ -92,6 +97,7 @@ protected:
         auto jit = KernelGenerator::get_jit_constants(params);
         const auto desc = params.typed_desc<decoder_pre_attn>();
         jit.make("MK_H", cols(params, 2));
+        jit.make("MK_ST", scales_transposed(params));
         jit.make("MK_D", desc->head_size);
         jit.make("MK_QH", desc->q_heads);
         jit.make("MK_KVH", desc->kv_heads);
@@ -170,6 +176,7 @@ protected:
         auto jit = KernelGenerator::get_jit_constants(params);
         const auto desc = params.typed_desc<decoder_post_attn>();
         jit.make("MK_H", rows(params, 2));
+        jit.make("MK_ST", scales_transposed(params));
         jit.make("MK_A", cols(params, 2));
         jit.make("MK_F", rows(params, 5));
         jit.make("MK_GS", group_size);
@@ -287,6 +294,7 @@ protected:
         auto jit = KernelGenerator::get_jit_constants(params);
         const auto info = step_info(m_step);
         jit.make("MK_OP", info.op);
+        jit.make("MK_ST", scales_transposed(params));
         if (info.op == op_quant) {
             jit.make("MK_K", step_k(params, m_step));
             jit.make("MK_RMS", info.rms ? 1 : 0);

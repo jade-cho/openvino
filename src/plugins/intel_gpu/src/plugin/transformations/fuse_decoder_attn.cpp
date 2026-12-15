@@ -124,6 +124,16 @@ ov::Output<ov::Node> transposed_scales(const ov::Output<ov::Node>& scales) {
     return std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{shape[1], shape[0]}, dst);
 }
 
+// The OCL kernels read the oneDNN [K / G, N] scales too, so the [N, K / G] original is dropped.
+// OV_GPU_MK_SCALES_T=0 keeps both copies.
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> kernel_and_dnn_scales(const ov::Output<ov::Node>& scales) {
+    auto t = transposed_scales(scales);
+    if (const char* e = std::getenv("OV_GPU_MK_SCALES_T"); e != nullptr && std::string(e) == "0") {
+        return {scales, t};
+    }
+    return {t, t};
+}
+
 // The decode kernel also writes the new token into the KV cache when the cache is the 4-bit layout it knows
 // (block 16, K by channel: [blocks, kv_heads, 16 / 2 + 4, D] bytes; V by token: [blocks, kv_heads, 16, D / 2 + 4] bytes)
 // and a head is one work-group. OV_GPU_MK_KV=0 keeps the update in paged attention.
@@ -248,15 +258,16 @@ bool FuseDecoderPreAttn::run_on_model(const std::shared_ptr<ov::Model>& model) {
             continue;
         }
 
+        const auto qkv_s = kernel_and_dnn_scales(fc->input_value(3));
         ov::OutputVector args{rms->input_value(0),
                               rms->input_value(1),
                               fc->input_value(1),
-                              fc->input_value(3),
+                              qkv_s.first,
                               q_rope->input_value(1),
                               q_rope->input_value(2),
                               q_rope->input_value(3),
                               k_rope->input_value(3),
-                              transposed_scales(fc->input_value(3))};
+                              qkv_s.second};
         const bool fuse_kv = kv_update_fusable(pa, kv_heads, head_size);
         if (fuse_kv) {
             // key_cache, value_cache, past_lens, block_indices, block_indices_begins
@@ -366,21 +377,25 @@ bool FuseDecoderPostAttn::run_on_model(const std::shared_ptr<ov::Model>& model) 
             continue;
         }
 
+        const auto o_s = kernel_and_dnn_scales(o_fc->input_value(3));
+        const auto g_s = kernel_and_dnn_scales(gate_fc->input_value(3));
+        const auto u_s = kernel_and_dnn_scales(up_fc->input_value(3));
+        const auto d_s = kernel_and_dnn_scales(down_fc->input_value(3));
         auto post = std::make_shared<ov::intel_gpu::op::DecoderPostAttn>(ov::OutputVector{attn,
-                                                                                           residual,
-                                                                                           o_fc->input_value(1),
-                                                                                           o_fc->input_value(3),
-                                                                                           rms->input_value(1),
-                                                                                           gate_fc->input_value(1),
-                                                                                           gate_fc->input_value(3),
-                                                                                           up_fc->input_value(1),
-                                                                                           up_fc->input_value(3),
-                                                                                           down_fc->input_value(1),
-                                                                                           down_fc->input_value(3),
-                                                                                           transposed_scales(o_fc->input_value(3)),
-                                                                                           transposed_scales(gate_fc->input_value(3)),
-                                                                                           transposed_scales(up_fc->input_value(3)),
-                                                                                           transposed_scales(down_fc->input_value(3))},
+                                                                                          residual,
+                                                                                          o_fc->input_value(1),
+                                                                                          o_s.first,
+                                                                                          rms->input_value(1),
+                                                                                          gate_fc->input_value(1),
+                                                                                          g_s.first,
+                                                                                          up_fc->input_value(1),
+                                                                                          u_s.first,
+                                                                                          down_fc->input_value(1),
+                                                                                          d_s.first,
+                                                                                          o_s.second,
+                                                                                          g_s.second,
+                                                                                          u_s.second,
+                                                                                          d_s.second},
                                                                          static_cast<float>(rms->get_epsilon()));
         post->set_friendly_name(add_1->get_friendly_name());
         ov::copy_runtime_info({o_fc, add, rms, gate_fc, up_fc, swish, mul, down_fc, add_1}, post);

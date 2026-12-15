@@ -82,6 +82,9 @@ KERNEL(decoder_attn_prefill)(const __global half* src,  // [T, K]
 #endif
 #define MK_NJ (MK_NB * MK_NW)  // 16-row weight tiles per sub-group
 #define MK_G (MK_K / 128)
+// [K / 128, N] scales: single-weight GEMMs stage the work-group's rows in SLM once (the group loop would otherwise
+// wait on a new cache line per group); gate / up has enough work per group to hide direct reads.
+#define MK_ST_SLM (MK_ST && MK_NW == 1)
 
 // Sub-group = 16 tokens (two DPAS blocks of 8) by MK_NB 16-row weight tiles (of each weight).
 // Work-group = MK_SGM sub-groups stacked along the tokens, sharing the weight rows (L1 hits).
@@ -105,6 +108,31 @@ KERNEL(decoder_attn_prefill)(const __global char* xq,    // [T, K]
     const int lane = get_sub_group_local_id();
     const int m0 = (get_group_id(0) * MK_SGM + get_sub_group_id()) * 16;
     const int n0 = get_group_id(1) * MK_NB * 16;
+#if MK_ST_SLM
+    // Filled by all sub-groups before the ones past the last token leave.
+    __local half sl_s[MK_G * MK_NJ * 16];
+    // Row i = (group i / MK_NJ, tile i % MK_NJ), one block read per row; all loads issue before the stores.
+    half sv[(MK_G * MK_NJ + MK_SGM - 1) / MK_SGM];
+    unroll_for (int r = 0; r < (MK_G * MK_NJ + MK_SGM - 1) / MK_SGM; ++r) {
+        const int i = get_sub_group_id() + r * MK_SGM;
+        if (i < MK_G * MK_NJ) {
+            const int jj = i % MK_NJ;
+#if MK_NW == 2
+            const __global half* sj = jj < MK_NB ? s : s2;
+#else
+            const __global half* sj = s;
+#endif
+            sv[r] = as_half(intel_sub_group_block_read_us((const __global ushort*)(sj + (size_t)(i / MK_NJ) * MK_N + n0 + (jj % MK_NB) * 16)));
+        }
+    }
+    unroll_for (int r = 0; r < (MK_G * MK_NJ + MK_SGM - 1) / MK_SGM; ++r) {
+        const int i = get_sub_group_id() + r * MK_SGM;
+        if (i < MK_G * MK_NJ) {
+            sl_s[i * 16 + lane] = sv[r];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+#endif
     if (m0 >= ntok) {
         return;
     }
@@ -120,7 +148,11 @@ KERNEL(decoder_attn_prefill)(const __global char* xq,    // [T, K]
         const __global half* sj = s;
 #endif
         wr[j] = (const __global uint*)(wj + (size_t)n * (MK_K / 2));
+#if MK_ST
+        sr[j] = sj + n;
+#else
         sr[j] = sj + (size_t)n * MK_G;
+#endif
     }
     const __global float* xs = xsc + (size_t)min(m0 + lane, ntok - 1) * MK_G;
 
@@ -132,6 +164,12 @@ KERNEL(decoder_attn_prefill)(const __global char* xq,    // [T, K]
     }
 
     for (int g = 0; g < MK_G; ++g) {
+#if MK_ST_SLM
+        float bs[MK_NJ];
+        unroll_for (int j = 0; j < MK_NJ; ++j) {
+            bs[j] = sl_s[(g * MK_NJ + j) * 16 + lane];
+        }
+#endif
         ushort a_all[2][32];
         unroll_for (int h = 0; h < 2; ++h) {
             intel_sub_group_2d_block_read_8b_16r32x2c((__global void*)xq, MK_K, ntok, MK_K, (int2)(g * 128 + h * 64, m0), a_all[h]);
@@ -158,10 +196,12 @@ KERNEL(decoder_attn_prefill)(const __global char* xq,    // [T, K]
             }
         }
         const float as = xs[g];
+#if !MK_ST_SLM
         float bs[MK_NJ];
         unroll_for (int j = 0; j < MK_NJ; ++j) {
-            bs[j] = sr[j][g];
+            bs[j] = sr[j][(size_t)g * (MK_ST ? MK_N : 1)];
         }
+#endif
         unroll_for (int mb = 0; mb < 2; ++mb) {
             unroll_for (int t = 0; t < 8; ++t) {
                 const float at = sub_group_broadcast(as, mb * 8 + t);

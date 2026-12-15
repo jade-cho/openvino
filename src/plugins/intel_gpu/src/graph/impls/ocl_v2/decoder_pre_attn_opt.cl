@@ -251,7 +251,7 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
     for (int lt = sg / MK_KS; lt < MK_HT; lt += MK_RB) {
         const int tile = (lt / MK_HH) * (MK_D / 32) + part * MK_HH + lt % MK_HH;
         float acc[1] = {0.0f};
-        FUNC_CALL(mk_tile_dot)(acc, qkv_w, qkv_s, MK_H, head * MK_D + tile * 16, sg % MK_KS, MK_KS, xq, xsc);
+        FUNC_CALL(mk_tile_dot)(acc, qkv_w, qkv_s, MK_H, MK_NH * MK_D, head * MK_D + tile * 16, sg % MK_KS, MK_KS, xq, xsc);
         FUNC_CALL(mk_tile_reduce)(acc, red, MK_KS);
         if (sg % MK_KS == 0) {
             hv[tile * 16 + lane] = acc[0];
