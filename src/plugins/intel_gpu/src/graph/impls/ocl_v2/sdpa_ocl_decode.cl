@@ -388,7 +388,11 @@ KERNEL(sdpa_ocl_decode)(
     __global OUTPUT_TYPE* output,
     __global SOFTMAX_ACCUMULATOR_TYPE* exp_sums,
     __global SOFTMAX_ACCUMULATOR_TYPE* max_logits,
-    __global OUTPUT_TYPE* tmp_out) {
+    __global OUTPUT_TYPE* tmp_out
+#if LASTWG_FINALIZE
+    , __global int* wg_counter
+#endif
+    ) {
     // Inputs / outputs (same shapes pa_sdpa_opt documents):
     //   query:       [sequences_num, HEADS_NUM * K_HEAD_SIZE]  (+ optional feature padding)
     //   key_cache:   [num_blocks, KV_HEADS_NUM, PAGED_ATTENTION_BLOCK_SIZE, K_HEAD_SIZE]
@@ -398,6 +402,9 @@ KERNEL(sdpa_ocl_decode)(
     //   tmp_out:     [sequences_num, HEADS_NUM, total_partitions_num, V_HEAD_SIZE]
     const uint lane = get_sub_group_local_id();
     const uint sgid = get_sub_group_id();
+#if LASTWG_FINALIZE
+    __local int lastwg_flag;
+#endif
 
     // Dim 1 carries (sequence, head group): dim 0 is the lanes and dim 2 must be the partition, so
     // that get_num_groups(2) is stage 1's total_partitions_num. A head group is Q_PER_WG
@@ -1220,6 +1227,114 @@ KERNEL(sdpa_ocl_decode)(
             max_logits[offset] = QV(m_wg, m);
         }
     }
+
+#if LASTWG_FINALIZE
+    // The last workgroup of a head group to finish merges the partitions in place of pa_sdpa_finalization_stage
+    // (same register-version arithmetic, so the output is bit-identical). wg_counter[get_group_id(1)] counts the
+    // finished partitions and is reset by the merging workgroup; the host zeroes it on allocation.
+    if (effective_seq_len > SEQ_LEN_PARTITION_SIZE && total_partitions_num > 1) {
+        const uint num_of_partitions = min((uint)CEIL_DIV(effective_seq_len, SEQ_LEN_PARTITION_SIZE), total_partitions_num);
+        barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
+        if (sgid == 0 && lane == 0) {
+            volatile __global atomic_int* cnt = (volatile __global atomic_int*)(wg_counter + get_group_id(1));
+            const int done = atomic_fetch_add_explicit(cnt, 1, memory_order_acq_rel, memory_scope_device);
+            const int last = done == (int)num_of_partitions - 1;
+            if (last) {
+                atomic_store_explicit(cnt, 0, memory_order_relaxed, memory_scope_device);
+            }
+            lastwg_flag = last;
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
+        if (!lastwg_flag) {
+            return;
+        }
+#    if (SG_PER_WG % Q_PER_WG) == 0 && (V_HEAD_SIZE % ((SG_PER_WG / Q_PER_WG) * SUBGROUP_SIZE)) == 0
+#        define LW_SGS_PER_HEAD (SG_PER_WG / Q_PER_WG)
+#        define LW_VALS         (V_HEAD_SIZE / (LW_SGS_PER_HEAD * SUBGROUP_SIZE))
+#        define LW_MAX_PARTS    8
+        if (num_of_partitions <= LW_MAX_PARTS) {
+            // Every subgroup takes LW_VALS values per lane of one head and issues all its reads (statistics with
+            // lane == partition, every partition's tmp_out) before using any, so the merge waits for one read.
+            const uint m = sgid / LW_SGS_PER_HEAD;
+#        ifdef HAS_HEAD_LEFTOVERS
+            if (m >= heads_this_wg) {
+                return;
+            }
+#        endif
+            const uint head = head_base + m;
+            const uint value0 = (sgid % LW_SGS_PER_HEAD) * (LW_VALS * SUBGROUP_SIZE) + lane * LW_VALS;
+            const size_t sums_base = (size_t)seq_idx * HEADS_NUM * total_partitions_num + (size_t)head * total_partitions_num;
+            const size_t tmp_base = (size_t)seq_idx * HEADS_NUM * V_HEAD_SIZE * total_partitions_num +
+                                    (size_t)head * V_HEAD_SIZE * total_partitions_num + value0;
+            const bool on = lane < num_of_partitions;
+            const SOFTMAX_ACCUMULATOR_TYPE ml = on ? max_logits[sums_base + lane] : SOFTMAX_ACCUMULATOR_VAL_MIN;
+            const SOFTMAX_ACCUMULATOR_TYPE es = on ? exp_sums[sums_base + lane] : SOFTMAX_ACCUMULATOR_VAL_ZERO;
+            OUTPUT_TYPE t[LW_MAX_PARTS][LW_VALS];
+            unroll_for(uint p = 0; p < LW_MAX_PARTS; ++p) {
+                unroll_for(uint v = 0; v < LW_VALS; ++v) {
+                    t[p][v] = p < num_of_partitions ? tmp_out[tmp_base + (size_t)p * V_HEAD_SIZE + v] : (OUTPUT_TYPE)0;
+                }
+            }
+            const SOFTMAX_ACCUMULATOR_TYPE global_max = sub_group_reduce_max(ml);
+            const SOFTMAX_ACCUMULATOR_TYPE e = on ? es * native_exp(ml - global_max) : SOFTMAX_ACCUMULATOR_VAL_ZERO;
+            const SOFTMAX_ACCUMULATOR_TYPE global_sum = sub_group_reduce_add(e);
+            SOFTMAX_ACCUMULATOR_TYPE acc[LW_VALS];
+            unroll_for(uint v = 0; v < LW_VALS; ++v) {
+                acc[v] = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+            }
+            unroll_for(uint p = 0; p < LW_MAX_PARTS; ++p) {
+                if (p < num_of_partitions) {
+                    const SOFTMAX_ACCUMULATOR_TYPE ep = sub_group_broadcast(e, p);
+                    unroll_for(uint v = 0; v < LW_VALS; ++v) {
+                        acc[v] += TO_SOFTMAX_ACCUMULATOR_TYPE(t[p][v]) * ep / TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum);
+                    }
+                }
+            }
+            unroll_for(uint v = 0; v < LW_VALS; ++v) {
+                output[(size_t)seq_idx * HEADS_NUM * V_HEAD_SIZE + (size_t)head * V_HEAD_SIZE + value0 + v] = TO_OUTPUT_TYPE(acc[v]);
+            }
+            return;
+        }
+#    endif
+        for (uint w = sgid; w < V_TILES * Q_PER_WG; w += SG_PER_WG) {
+            const uint m = w / V_TILES;
+#    ifdef HAS_HEAD_LEFTOVERS
+            if (m >= heads_this_wg) {
+                continue;
+            }
+#    endif
+            const uint head = head_base + m;
+            const uint value = (w % V_TILES) * SUBGROUP_SIZE + lane;
+            const size_t sums_base = (size_t)seq_idx * HEADS_NUM * total_partitions_num + (size_t)head * total_partitions_num;
+            SOFTMAX_ACCUMULATOR_TYPE local_max_logit = SOFTMAX_ACCUMULATOR_VAL_MIN;
+            for (uint i = 0; i < CEIL_DIV(num_of_partitions, SUBGROUP_SIZE); i++) {
+                const uint partition = i * SUBGROUP_SIZE + lane;
+                if (partition < num_of_partitions) {
+                    local_max_logit = SOFTMAX_ACCUMULATOR_MAX_FUNC(local_max_logit, max_logits[sums_base + partition]);
+                }
+            }
+            const SOFTMAX_ACCUMULATOR_TYPE global_max = sub_group_reduce_max(local_max_logit);
+            SOFTMAX_ACCUMULATOR_TYPE local_exp_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+            for (uint i = 0; i < CEIL_DIV(num_of_partitions, SUBGROUP_SIZE); i++) {
+                const uint partition = i * SUBGROUP_SIZE + lane;
+                if (partition < num_of_partitions) {
+                    local_exp_sum += exp_sums[sums_base + partition] * native_exp(max_logits[sums_base + partition] - global_max);
+                }
+            }
+            const SOFTMAX_ACCUMULATOR_TYPE global_sum = sub_group_reduce_add(local_exp_sum);
+            SOFTMAX_ACCUMULATOR_TYPE acc = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+            const size_t tmp_base = (size_t)seq_idx * HEADS_NUM * V_HEAD_SIZE * total_partitions_num +
+                                    (size_t)head * V_HEAD_SIZE * total_partitions_num + value;
+            for (uint partition = 0; partition < num_of_partitions; partition++) {
+                const SOFTMAX_ACCUMULATOR_TYPE e =
+                    exp_sums[sums_base + partition] * native_exp(max_logits[sums_base + partition] - global_max);
+                acc += TO_SOFTMAX_ACCUMULATOR_TYPE(tmp_out[tmp_base + (size_t)partition * V_HEAD_SIZE]) * e /
+                       TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum);
+            }
+            output[(size_t)seq_idx * HEADS_NUM * V_HEAD_SIZE + (size_t)head * V_HEAD_SIZE + value] = TO_OUTPUT_TYPE(acc);
+        }
+    }
+#endif
 }
 
 #endif  // SUBGROUP_SIZE == 8

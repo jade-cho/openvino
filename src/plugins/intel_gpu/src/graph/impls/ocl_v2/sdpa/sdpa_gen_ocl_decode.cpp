@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -422,6 +423,15 @@ size_t SDPAOclDecodeGenerator::get_q_per_wg(const RuntimeParams& params) {
 
 // An op refused here runs pa_single_token / pa_gqa_single_token, which read both K page layouts. The device part
 // lives in paged_attention.hpp.
+bool SDPAOclDecodeGenerator::lastwg_finalize(const RuntimeParams& params) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("OV_GPU_PA_LASTWG");
+        return v == nullptr || std::string(v) != "0";
+    }();
+    const auto desc = params.typed_desc<paged_attention>();
+    return enabled && decode_subgroup_size(params) == 16 && !desc->has_scores_output() && !desc->has_adaptive_rkv;
+}
+
 bool SDPAOclDecodeGenerator::supported(const RuntimeParams& params) {
     const auto& device_info = params.get_device_info();
     // The device part (paged_attention.hpp): xe_hpc and Xe2+ XMX. xe_hpg keeps the opt kernels, so the SG8 reader is not
@@ -498,6 +508,7 @@ JitConstants SDPAOclDecodeGenerator::get_jit_constants(const RuntimeParams& para
     jit.make("HEAD_ITERS", ceil_div(kv_group_size, q.m));
     jit.make("SV_DIM_SGS", get_sv_dim_sgs(sg_per_wg, desc->v_head_size / c.sg, q.v_page_1d));
     jit.make("V_PAGE_1D", q.v_page_1d ? 1 : 0);
+    jit.make("LASTWG_FINALIZE", lastwg_finalize(params) ? 1 : 0);
     jit.make("K_LANE_TILES", c.k_lane_tiles);
 
     // The low-register layout and the two S*V savings that ride with it, each where it applies.
@@ -593,6 +604,9 @@ Arguments SDPAOclDecodeGenerator::get_arguments_desc(const RuntimeParams& params
     args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 3});
     args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 4});
     args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 5});
+    if (lastwg_finalize(params)) {
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 6});
+    }
 
     return args;
 }
