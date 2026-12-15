@@ -170,6 +170,18 @@ inline void FUNC(mk_kv_write_v)(const __global half* in, __global uchar* page, c
 }
 #endif
 
+#if MK_TSTAMP
+ulong __attribute__((overloadable)) intel_get_cycle_counter(void);
+// debug: per work-group cycle stamps [wg][4] = start, prologue done, qkv done, end
+#define MK_TS(i)                                                  \
+    barrier(CLK_LOCAL_MEM_FENCE);                                 \
+    if (get_local_id(0) == 0) {                                   \
+        ts[get_group_id(0) * 4 + (i)] = intel_get_cycle_counter(); \
+    }
+#else
+#define MK_TS(i)
+#endif
+
 REQD_SUB_GROUP_SIZE(16)
 __attribute__((reqd_work_group_size(MK_LWS, 1, 1)))
 KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
@@ -185,6 +197,9 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
                              __global half* v_out,           // [1, KVH * D]
                              __global int* xchg,             // [NH * 8]
                              int ntok
+#if MK_TSTAMP
+                             , __global ulong* ts
+#endif
 #if MK_KV
                              ,
                              __global uchar* key_cache,
@@ -199,7 +214,7 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
     __local float red[MK_SG * 16];
     __local float hv[MK_D];
     __local float rr[1];
-    __local float tmp[16];
+    __local float tmp[MK_SG > 16 ? MK_SG : 16];
 
     const int head = get_group_id(0) / MK_SPLIT;
     const int part = get_group_id(0) % MK_SPLIT;
@@ -219,12 +234,14 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
     }
 #endif
 
+    MK_TS(0)
 #if MK_QFAST
     FUNC_CALL(mk_quant1_to_local)(hidden, MK_H, MK_NR(MK_H), ln_gamma, MK_EPS, xq, xsc, tmp);
 #else
     FUNC_CALL(mk_rms_factor)(hidden, MK_H, 1, MK_EPS, rr, tmp);
     FUNC_CALL(mk_quant_to_local)(hidden, MK_H, 1, ln_gamma, rr, xq, xsc);
 #endif
+    MK_TS(1)
 
     for (int lt = sg / MK_KS; lt < MK_HT; lt += MK_RB) {
         const int tile = (lt / MK_HH) * (MK_D / 32) + part * MK_HH + lt % MK_HH;
@@ -236,6 +253,7 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+    MK_TS(2)
 
     // Dimension owned by this lane (lanes past MK_D / 2 idle).
     const bool active = lid < MK_HT * 16;
@@ -252,6 +270,7 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
             FUNC_CALL(mk_kv_write_v)(v_out + (head - MK_QH - MK_KVH) * MK_D, value_cache + kv_page * (MK_D / 2 + 4) * MK_KV_BLOCK, kv_pos, lane);
         }
 #endif
+        MK_TS(3)
         return;
     }
 
@@ -297,4 +316,5 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
         }
     }
 #endif
+    MK_TS(3)
 }

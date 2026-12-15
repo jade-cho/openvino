@@ -75,6 +75,12 @@ size_t pre_attn_split() {
     return env_size("OV_GPU_MK_PRE_SPLIT", 1);
 }
 
+// Work-group size of the decode pre_attn kernel: 32 sub-groups quantize the 2560 activations in one
+// round and 4 share each tile (B70: 17.8 -> 17.1 us per layer vs 256 / 2).
+size_t pre_attn_lws() {
+    return env_size("OV_GPU_MK_PRE_LWS", 512);
+}
+
 class DecoderPreAttnGenerator : public KernelGenerator {
 public:
     explicit DecoderPreAttnGenerator(size_t tokens_per_pass, std::string_view suffix)
@@ -92,10 +98,10 @@ protected:
         jit.make("MK_NH", desc->q_heads + 2 * desc->kv_heads);
         jit.make("MK_GS", group_size);
         jit.make("MK_TB", m_tb);
-        jit.make("MK_LWS", lws);
+        jit.make("MK_LWS", pre_attn_lws());
         jit.make("MK_EPS", desc->epsilon);
         jit.make("MK_QK_EPS", desc->qk_epsilon);
-        jit.make("MK_KS", env_size("OV_GPU_MK_PRE_KS", 2));  // sub-groups per 16-row tile
+        jit.make("MK_KS", env_size("OV_GPU_MK_PRE_KS", pre_attn_lws() / 128));  // sub-groups per 16-row tile
         jit.make("MK_SPLIT", pre_attn_split());
         jit.make("MK_X2", m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0);  // residual int8 activations
         jit.make("MK_QFAST", m_tb == 1 ? env_size("OV_GPU_MK_QFAST", 1) : 0);  // one-pass rms + quantization
@@ -136,8 +142,8 @@ protected:
             const auto desc = params.typed_desc<decoder_pre_attn>();
             const size_t tokens = token_count(params.get_output_layout(0));
             const size_t heads = desc->q_heads + 2 * desc->kv_heads;
-            kd.params.workGroups.global = {heads * pre_attn_split() * lws, 1, 1};
-            kd.params.workGroups.local = {lws, 1, 1};
+            kd.params.workGroups.global = {heads * pre_attn_split() * pre_attn_lws(), 1, 1};
+            kd.params.workGroups.local = {pre_attn_lws(), 1, 1};
             set_token_scalar(kd, tokens);
         }};
     }

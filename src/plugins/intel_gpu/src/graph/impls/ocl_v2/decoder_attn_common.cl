@@ -43,6 +43,7 @@ extern void __builtin_IB_eu_thread_pause(uint);
 #define MK_RB (MK_SG / MK_KS) // 16-row tiles per work-group
 
 // Sum over the work-group. Uniform control flow required.
+// tmp: one float per sub-group
 inline float FUNC(mk_wg_sum)(float v, __local float* tmp) {
     v = sub_group_reduce_add(v);
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -50,8 +51,11 @@ inline float FUNC(mk_wg_sum)(float v, __local float* tmp) {
         tmp[get_sub_group_id()] = v;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const uint lane = get_sub_group_local_id();
-    return sub_group_reduce_add(lane < get_num_sub_groups() ? tmp[lane] : 0.0f);
+    float t = 0.0f;
+    for (uint i = get_sub_group_local_id(); i < get_num_sub_groups(); i += 16) {
+        t += tmp[i];
+    }
+    return sub_group_reduce_add(t);
 }
 
 // rr[t] = rsqrt(mean(src[t]^2) + eps) for t < tb; src rows have n f16 values.
