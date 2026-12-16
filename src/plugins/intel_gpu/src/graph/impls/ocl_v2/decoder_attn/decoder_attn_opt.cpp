@@ -366,12 +366,15 @@ private:
 };
 
 
-// Multi-token prompts of at least this many tokens run the four FC GEMMs with oneDNN instead of
-// the MK tile GEMM (the oneDNN GEMM is faster for large M); quantization, RMSNorm, RoPE and the
-// epilogues stay in the MK stages. Decode is not affected. 256: crossover on PTL-H (MK tile GEMM
-// faster at 224 tokens, oneDNN at 926).
-size_t onednn_min_tokens() {
-    return env_size("OV_GPU_MK_PF_DNN_T", 256);
+// Multi-token runs (prompts, and decode of several sequences under continuous batching) use the four FC
+// GEMMs of oneDNN instead of the MK tile GEMM for small and large M; quantization, RMSNorm, RoPE and
+// the epilogues stay in the MK stages. Single-token decode is not affected. Crossovers on B70: oneDNN
+// is faster up to 32 tokens and from 129 tokens (the MK tile GEMM steps up past 128), the MK tile GEMM
+// in between. On PTL-H the upper crossover was about 256.
+bool use_onednn_gemm(size_t tokens) {
+    static const size_t lo = env_size("OV_GPU_MK_PF_DNN_LO", 32);
+    static const size_t hi = env_size("OV_GPU_MK_PF_DNN_T", 129);
+    return tokens > 1 && (tokens <= lo || tokens >= hi);
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -508,7 +511,7 @@ public:
         }
 #ifdef ENABLE_ONEDNN_FOR_GPU
         const size_t tokens = token_count(instance.get_impl_params()->get_output_layout(0));
-        if (tokens > 1 && tokens >= onednn_min_tokens()) {
+        if (use_onednn_gemm(tokens)) {
             // Refresh kernel arguments and dispatch data like PrimitiveImplOCL::execute(); without it the MK
             // stages kept the buffers of the previous prompt length (GPU page fault in WWB).
             update_rt_params(instance);
@@ -576,7 +579,7 @@ public:
         const size_t ffn = params.get_input_layout(5).get_partial_shape()[0].get_length();
         return {BufferDescriptor{64, ov::element::i32, false, false}, BufferDescriptor{tokens * ffn, ov::element::f16},
                 BufferDescriptor{tokens * ffn, ov::element::i8}, BufferDescriptor{tokens * ffn / group_size, ov::element::f32},
-                BufferDescriptor{tokens > 1 && tokens >= onednn_min_tokens() ? tokens * ffn : 1, ov::element::f16}};
+                BufferDescriptor{use_onednn_gemm(tokens) ? tokens * ffn : 1, ov::element::f16}};
     }
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
@@ -592,7 +595,7 @@ public:
         }
 #ifdef ENABLE_ONEDNN_FOR_GPU
         const size_t tokens = token_count(instance.get_impl_params()->get_output_layout(0));
-        if (tokens > 1 && tokens >= onednn_min_tokens()) {
+        if (use_onednn_gemm(tokens)) {
             // Refresh kernel arguments and dispatch data like PrimitiveImplOCL::execute(); without it the MK
             // stages kept the buffers of the previous prompt length (GPU page fault in WWB).
             update_rt_params(instance);
