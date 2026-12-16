@@ -294,6 +294,13 @@ size_t step_k(const RuntimeParams& params, PrefillStep step) {
     return 0;
 }
 
+// Heads per work-group of the q/k norm + RoPE step (one sub-group per head and token).
+size_t rope_heads_per_wg(const RuntimeParams& params) {
+    const auto desc = params.typed_desc<decoder_pre_attn>();
+    const size_t nh = desc->q_heads + 2 * desc->kv_heads;
+    return nh % 4 == 0 ? 4 : nh % 2 == 0 ? 2 : 1;
+}
+
 size_t prefill_sgm() {
     return env_size("OV_GPU_MK_PF_SGM", 4);
 }
@@ -326,6 +333,7 @@ protected:
             jit.make("MK_KVH", desc->kv_heads);
             jit.make("MK_NH", desc->q_heads + 2 * desc->kv_heads);
             jit.make("MK_QK_EPS", desc->qk_epsilon);
+            jit.make("MK_RSG", rope_heads_per_wg(params));
         }
         return jit;
     }
@@ -367,8 +375,8 @@ protected:
                 wg.local = {mb, 1, 1};
             } else {
                 const auto desc = params.typed_desc<decoder_pre_attn>();
-                wg.global = {(desc->q_heads + 2 * desc->kv_heads) * desc->head_size, tokens, 1};
-                wg.local = {desc->head_size, 1, 1};
+                wg.global = {(desc->q_heads + 2 * desc->kv_heads) * 16, tokens, 1};
+                wg.local = {16 * rope_heads_per_wg(params), 1, 1};
             }
             set_token_scalar(kd, tokens);
         }};

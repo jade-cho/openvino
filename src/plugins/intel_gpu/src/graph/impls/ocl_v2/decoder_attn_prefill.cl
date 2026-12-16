@@ -231,9 +231,16 @@ KERNEL(decoder_attn_prefill)(const __global char* xq,    // [T, K]
 
 #elif MK_OP == MK_OP_ROPE
 
-// One work-group of MK_D lanes per (head, token). Heads: [0, QH) q, [QH, QH + KVH) k, then v.
+// One sub-group per (head, token), MK_RSG heads of the same token per work-group. Sub-group block
+// reads / writes: lane l owns dimensions l + 16 j (j < 4) and their RoPE partners 64 + l + 16 j
+// (MK_D == 128), so the head norm is a sub-group reduction. Heads: [0, QH) q, [QH, QH + KVH) k, then v.
+#if MK_D != 128
+#error "MK_OP_ROPE needs MK_D == 128"
+#endif
+#define MK_RD4(p) as_half4(intel_sub_group_block_read_us4((const __global ushort*)(p)))
+#define MK_WR4(p, x) intel_sub_group_block_write_us4((__global ushort*)(p), as_ushort4(x))
 REQD_SUB_GROUP_SIZE(16)
-__attribute__((reqd_work_group_size(MK_D, 1, 1)))
+__attribute__((reqd_work_group_size(16 * MK_RSG, 1, 1)))
 KERNEL(decoder_attn_prefill)(const __global half* qkv,      // [T, NH * D]
                              const __global half* cos_t,    // [T, D]
                              const __global half* sin_t,    // [T, D]
@@ -243,31 +250,33 @@ KERNEL(decoder_attn_prefill)(const __global half* qkv,      // [T, NH * D]
                              __global half* k_out,          // [T, KVH * D]
                              __global half* v_out,          // [T, KVH * D]
                              int ntok) {
-    __local float hv[MK_D];
-    __local float tmp[16];
-    const int head = get_group_id(0);
+    const int head = get_group_id(0) * MK_RSG + get_sub_group_id();
     const int t = get_group_id(1);
-    const int d = get_local_id(0);
-    const float v = qkv[(size_t)t * (MK_NH * MK_D) + head * MK_D + d];
+    const __global half* src = qkv + (size_t)t * (MK_NH * MK_D) + head * MK_D;
+    const half4 a = MK_RD4(src);
+    const half4 b = MK_RD4(src + MK_D / 2);
     if (head >= MK_QH + MK_KVH) {
-        v_out[(size_t)t * (MK_KVH * MK_D) + (head - MK_QH - MK_KVH) * MK_D + d] = (half)v;
+        __global half* dst = v_out + (size_t)t * (MK_KVH * MK_D) + (head - MK_QH - MK_KVH) * MK_D;
+        MK_WR4(dst, a);
+        MK_WR4(dst + MK_D / 2, b);
         return;
     }
-    hv[d] = v;
-    const float r = rsqrt(FUNC_CALL(mk_wg_sum)(v * v, tmp) / MK_D + MK_QK_EPS);
+    const float4 x0 = convert_float4(a);
+    const float4 x1 = convert_float4(b);
+    const float r = rsqrt(sub_group_reduce_add(dot(x0, x0) + dot(x1, x1)) / MK_D + MK_QK_EPS);
     const bool is_q = head < MK_QH;
     const __global half* gamma = is_q ? qn_gamma : kn_gamma;
-    const int pd = d < MK_D / 2 ? d + MK_D / 2 : d - MK_D / 2;
-    const float nv = v * r * (float)gamma[d];
-    const float np = hv[pd] * r * (float)gamma[pd];
-    const float c = cos_t[(size_t)t * MK_D + d];
-    const float sn = sin_t[(size_t)t * MK_D + d];
-    const float o = d < MK_D / 2 ? nv * c - np * sn : nv * c + np * sn;
-    if (is_q) {
-        q_out[(size_t)t * (MK_QH * MK_D) + head * MK_D + d] = (half)o;
-    } else {
-        k_out[(size_t)t * (MK_KVH * MK_D) + (head - MK_QH) * MK_D + d] = (half)o;
-    }
+    const float4 n0 = x0 * r * convert_float4(MK_RD4(gamma));
+    const float4 n1 = x1 * r * convert_float4(MK_RD4(gamma + MK_D / 2));
+    const __global half* ct = cos_t + (size_t)t * MK_D;
+    const __global half* st = sin_t + (size_t)t * MK_D;
+    const float4 o0 = n0 * convert_float4(MK_RD4(ct)) - n1 * convert_float4(MK_RD4(st));
+    const float4 o1 = n1 * convert_float4(MK_RD4(ct + MK_D / 2)) + n0 * convert_float4(MK_RD4(st + MK_D / 2));
+    __global half* dst = is_q ? q_out + (size_t)t * (MK_QH * MK_D) + head * MK_D : k_out + (size_t)t * (MK_KVH * MK_D) + (head - MK_QH) * MK_D;
+    MK_WR4(dst, convert_half4(o0));
+    MK_WR4(dst + MK_D / 2, convert_half4(o1));
 }
+#undef MK_RD4
+#undef MK_WR4
 
 #endif
