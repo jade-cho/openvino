@@ -774,6 +774,21 @@ public:
     }
 };
 
+// Subgroups per (sequence, head) workgroup of the single-token finalization (FIN_SGS in pa_sdpa_finalization_stage).
+// They split the partitions; 1 keeps one subgroup per 16 values walking every partition, which took 35 us a layer at
+// 32K keys on B70 against about 7 us with 16. OV_GPU_PA_FIN_SGS overrides (1 = plain version).
+size_t single_token_fin_sgs(const kernel_impl_params& params) {
+    static const size_t env = [] {
+        const char* v = std::getenv("OV_GPU_PA_FIN_SGS");
+        return v == nullptr ? size_t{16} : static_cast<size_t>(std::strtoul(v, nullptr, 10));
+    }();
+    const auto desc = params.typed_desc<paged_attention>();
+    if (env <= 1 || desc->has_scores_output() || desc->v_head_size % subgroup_size != 0) {
+        return 1;
+    }
+    return std::min(env, params.get_device_info().max_work_group_size / subgroup_size);
+}
+
 class PagedAttentionGeneratorSingleTokenFinalization : public PagedAttentionGeneratorBase {
 public:
     PagedAttentionGeneratorSingleTokenFinalization() : PagedAttentionGeneratorBase("_single_token_finalization") {}
@@ -781,6 +796,7 @@ public:
         auto jit = PagedAttentionGeneratorBase::get_jit_constants(params);
         jit.make("SDPA_STAGE_1", 1);
         jit.make("HEADS_PER_WI", 1);
+        jit.make("FIN_SGS", single_token_fin_sgs(params));
 
         const auto& in_offsets_map = params.in_port_to_shape_info_offset;
         const auto& out_offsets_map = params.out_port_to_shape_info_offset;
@@ -820,8 +836,14 @@ public:
             const size_t heads_num = desc->heads_num;
             const size_t head_size = desc->v_head_size;
 
-            wgs.global = {total_tokens, heads_num, head_size};
-            wgs.local = {1, 1, subgroup_size};
+            const size_t fin_sgs = single_token_fin_sgs(params);
+            if (fin_sgs > 1) {
+                wgs.global = {total_tokens, heads_num, fin_sgs * subgroup_size};
+                wgs.local = {1, 1, fin_sgs * subgroup_size};
+            } else {
+                wgs.global = {total_tokens, heads_num, head_size};
+                wgs.local = {1, 1, subgroup_size};
+            }
 
             scalars[0].t = ScalarDescriptor::Types::UINT32;
             scalars[0].v.u32 = static_cast<uint32_t>(rtp->num_of_partitions);
