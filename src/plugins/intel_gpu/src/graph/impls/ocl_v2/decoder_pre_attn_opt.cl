@@ -214,6 +214,68 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
                              const __global MK_POS_TYPE* position_ids
 #endif
                              ) {
+#if MK_TB > 1
+    // Up to MK_TB tokens of different sequences (continuous batching decode): one work-group per head
+    // computes all of them, so each weight row is read once per step. The graph writes the KV cache and
+    // builds the cos / sin tables ([T, D]) for multi-token runs.
+#if MK_KV || MK_SPLIT != 1
+#error "multi-token decode needs MK_KV == 0 and MK_SPLIT == 1"
+#endif
+    __local char xq[MK_TB * MK_H];
+    __local float xsc[MK_TB * (MK_H / 128)];
+    __local float red[MK_SG * MK_TB * 16];
+    __local float hv[MK_TB * MK_D];
+    __local float rr[MK_TB];
+    __local float tmp[MK_SG > 16 ? MK_SG : 16];
+
+    const int head = get_group_id(0);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    const int lid = get_local_id(0);
+    const int tb = min(ntok, MK_TB);
+
+    FUNC_CALL(mk_rms_factor)(hidden, MK_H, tb, MK_EPS, rr, tmp);
+    FUNC_CALL(mk_quant_to_local)(hidden, MK_H, tb, ln_gamma, rr, xq, xsc);
+    for (int tile = sg / MK_KS; tile < MK_HT; tile += MK_RB) {
+        float acc[MK_TB];
+        for (int t = 0; t < MK_TB; ++t) {
+            acc[t] = 0.0f;
+        }
+        FUNC_CALL(mk_tile_dot)(acc, qkv_w, qkv_s, MK_H, MK_NH * MK_D, head * MK_D + tile * 16, sg % MK_KS, MK_KS, xq, xsc);
+        FUNC_CALL(mk_tile_reduce)(acc, red, MK_KS);
+        if (sg % MK_KS == 0) {
+            for (int t = 0; t < tb; ++t) {
+                hv[t * MK_D + tile * 16 + lane] = acc[t];
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const bool active = lid < MK_D;
+    const int d = lid;
+    for (int t = 0; t < tb; ++t) {
+        const float v = active ? hv[t * MK_D + d] : 0.0f;
+        if (head >= MK_QH + MK_KVH) {
+            if (active) {
+                v_out[(t * MK_KVH + head - MK_QH - MK_KVH) * MK_D + d] = (half)v;
+            }
+            continue;
+        }
+        const float ss = FUNC_CALL(mk_wg_sum)(v * v, tmp);
+        if (active) {
+            const float r = rsqrt(ss / MK_D + MK_QK_EPS);
+            const bool is_q = head < MK_QH;
+            const __global half* gamma = is_q ? qn_gamma : kn_gamma;
+            __global half* out = is_q ? q_out + (t * MK_QH + head) * MK_D : k_out + (t * MK_KVH + head - MK_QH) * MK_D;
+            const int pd = d < MK_D / 2 ? d + MK_D / 2 : d - MK_D / 2;
+            const float n = v * r * (float)gamma[d];
+            const float np = hv[t * MK_D + pd] * r * (float)gamma[pd];
+            const float c = cos_t[t * MK_D + d];
+            const float s = sin_t[t * MK_D + d];
+            out[d] = (half)(d < MK_D / 2 ? n * c - np * s : n * c + np * s);
+        }
+    }
+#else
     __local char xq[MK_H * (1 + MK_X2)];
     __local float xsc[MK_H / 128];
     __local float red[MK_SG * 16];
@@ -329,4 +391,5 @@ KERNEL(decoder_pre_attn_opt)(const __global half* hidden,  // [1, H]
     }
 #endif
     MK_TS(3)
+#endif
 }

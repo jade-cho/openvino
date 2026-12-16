@@ -7,7 +7,7 @@
 //
 // int4 GEMM on XMX (DPAS i8 x i4):
 // - weights [N, K] signed int4, two per byte, low nibble first; scales [N, K / MK_GS] f16, MK_GS = 128
-// - activations of up to MK_TB (<= 8) tokens are quantized per token and per 128 group to int8 in
+// - activations of up to MK_TB (1, 2, 4 or 8) tokens are quantized per token and per 128 group to int8 in
 //   local memory: xq [MK_TB, K] int8, xsc [MK_TB, K / 128] f32
 // - a tile is 16 rows (lane l = row r0 + l) by all tokens; DPAS M = 8 rows of A are the tokens,
 //   N = 16 lanes are the rows, K = 32 per instruction. The 16 bytes of a row for one K32 step are
@@ -253,8 +253,12 @@ inline short8 FUNC(mk_load_a)(const __local char* xq, int k, int k0) {
 #endif
 #if MK_TB > 1
     a.s1 = as_short(p[k / 2]);
+#endif
+#if MK_TB > 2
     a.s2 = as_short(p[k]);
     a.s3 = as_short(p[3 * k / 2]);
+#endif
+#if MK_TB > 4
     a.s4 = as_short(p[2 * k]);
     a.s5 = as_short(p[5 * k / 2]);
     a.s6 = as_short(p[3 * k]);
@@ -291,8 +295,12 @@ inline void FUNC(mk_tile_dot)(float* acc, const __global uchar* w, const __globa
 #endif
 #if MK_TB > 1
         acc[1] += (float)c.s1 * ws * xsc[ng + g];
+#endif
+#if MK_TB > 2
         acc[2] += (float)c.s2 * ws * xsc[2 * ng + g];
         acc[3] += (float)c.s3 * ws * xsc[3 * ng + g];
+#endif
+#if MK_TB > 4
         acc[4] += (float)c.s4 * ws * xsc[4 * ng + g];
         acc[5] += (float)c.s5 * ws * xsc[5 * ng + g];
         acc[6] += (float)c.s6 * ws * xsc[6 * ng + g];

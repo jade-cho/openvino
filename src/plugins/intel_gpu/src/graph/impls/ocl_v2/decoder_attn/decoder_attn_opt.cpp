@@ -62,13 +62,25 @@ void set_token_scalar(KernelData& kd, size_t tokens) {
     kd.params.scalars.push_back(desc);
 }
 
+// Tokens of the multi-token decode stages (continuous batching: one token of up to this many sequences
+// per step). They read each weight once for all tokens like single-token decode; the kernels hold up to
+// 4 tokens, each costs about 6 us more per layer, so from 4 tokens the oneDNN GEMMs win on B70
+// (decode step 6.13 / 6.48 / 6.82 ms vs 6.45 / 6.54 / 6.66 ms for 2 / 3 / 4 sequences). 0 disables them.
+size_t mt_decode_tokens() {
+    return std::min<size_t>(env_size("OV_GPU_MK_MT", 3), 4);
+}
+
+bool use_mt_decode(size_t tokens) {
+    return tokens > 1 && tokens <= mt_decode_tokens();
+}
+
 // Number of persistent work-groups of decoder_post_attn. All of them must be resident at once
-// (grid barrier): 2 work-groups of 16 threads per Xe-core for decode; the multi-token stage keeps
-// 8 tokens of int8 activations (about 88 KB) in local memory, so only 1 per Xe-core is resident.
+// (grid barrier): 2 work-groups of 16 threads per Xe-core for decode and multi-token decode (4 tokens
+// of int8 activations, about 47 KB of local memory); 8 tokens (about 88 KB) leave only 1 per Xe-core.
 size_t post_attn_work_groups(const RuntimeParams& params, size_t tokens_per_pass) {
     const auto& info = params.get_device_info();
     const size_t xe_cores = std::max<size_t>(1, info.execution_units_count / 8);
-    if (tokens_per_pass > 1) {
+    if (tokens_per_pass > 4) {
         return env_size("OV_GPU_MK_NWG_PREFILL", xe_cores);
     }
     return env_size("OV_GPU_MK_NWG", xe_cores * 2);
@@ -108,7 +120,7 @@ protected:
         jit.make("MK_EPS", desc->epsilon);
         jit.make("MK_QK_EPS", desc->qk_epsilon);
         jit.make("MK_KS", env_size("OV_GPU_MK_PRE_KS", pre_attn_lws() / 128));  // sub-groups per 16-row tile
-        jit.make("MK_SPLIT", pre_attn_split());
+        jit.make("MK_SPLIT", m_tb == 1 ? pre_attn_split() : 1);
         jit.make("MK_X2", m_tb == 1 ? env_size("OV_GPU_MK_X2", 1) : 0);  // residual int8 activations
         jit.make("MK_QFAST", m_tb == 1 ? env_size("OV_GPU_MK_QFAST", 1) : 0);  // one-pass rms + quantization
         jit.make("MK_SPIN_MAX", env_size("OV_GPU_MK_SPIN_MAX", 1U << 24));
@@ -151,11 +163,12 @@ protected:
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
-        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
+        const size_t tb = m_tb;
+        return DispatchDataFunc{[tb](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
             const auto desc = params.typed_desc<decoder_pre_attn>();
             const size_t tokens = token_count(params.get_output_layout(0));
             const size_t heads = desc->q_heads + 2 * desc->kv_heads;
-            kd.params.workGroups.global = {heads * pre_attn_split() * pre_attn_lws(), 1, 1};
+            kd.params.workGroups.global = {heads * (tb == 1 ? pre_attn_split() : 1) * pre_attn_lws(), 1, 1};
             kd.params.workGroups.local = {pre_attn_lws(), 1, 1};
             set_token_scalar(kd, tokens);
         }};
@@ -374,7 +387,7 @@ private:
 bool use_onednn_gemm(size_t tokens) {
     static const size_t lo = env_size("OV_GPU_MK_PF_DNN_LO", 32);
     static const size_t hi = env_size("OV_GPU_MK_PF_DNN_T", 129);
-    return tokens > 1 && (tokens <= lo || tokens >= hi);
+    return tokens > 1 && !use_mt_decode(tokens) && (tokens <= lo || tokens >= hi);
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -468,6 +481,7 @@ public:
     Stage::Ptr quant = make_stage<DecoderPrefillGenerator>(PrefillStep::pre_quant, "pf_quant");
     Stage::Ptr qkv = make_stage<DecoderPrefillGenerator>(PrefillStep::pre_qkv, "pf_qkv");
     Stage::Ptr rope = make_stage<DecoderPrefillGenerator>(PrefillStep::pre_rope, "pf_rope");
+    Stage::Ptr decode_mt = make_stage<DecoderPreAttnGenerator>(4, "decode_mt");
 
     DecoderPreAttnOptImpl() : PrimitiveImplOCL(DecoderPreAttnOpt::get_type_info_static()) {}
     DecoderPreAttnOptImpl(const program_node& node, const RuntimeParams& params) : DecoderPreAttnOptImpl() {
@@ -475,6 +489,7 @@ public:
         add_stage(quant, params);
         add_stage(qkv, params);
         add_stage(rope, params);
+        add_stage(decode_mt, params);
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
@@ -482,8 +497,12 @@ public:
     }
 
     std::vector<size_t> get_stages_execution_order(const cldnn::kernel_impl_params& impl_params) const override {
-        if (token_count(impl_params.get_output_layout(0)) == 1) {
+        const size_t tokens = token_count(impl_params.get_output_layout(0));
+        if (tokens == 1) {
             return {0};
+        }
+        if (use_mt_decode(tokens)) {
+            return {4};
         }
         return {1, 2, 3};
     }
@@ -548,6 +567,7 @@ public:
     Stage::Ptr gate_up = make_stage<DecoderPrefillGenerator>(PrefillStep::post_gate_up, "pf_gate_up");
     Stage::Ptr quant_act = make_stage<DecoderPrefillGenerator>(PrefillStep::post_quant_act, "pf_quant_act");
     Stage::Ptr down = make_stage<DecoderPrefillGenerator>(PrefillStep::post_down, "pf_down");
+    Stage::Ptr decode_mt = make_stage<DecoderPostAttnGenerator>(4, "decode_mt");
 
     DecoderPostAttnOptImpl() : PrimitiveImplOCL(DecoderPostAttnOpt::get_type_info_static()) {}
     DecoderPostAttnOptImpl(const program_node& node, const RuntimeParams& params) : DecoderPostAttnOptImpl() {
@@ -558,6 +578,7 @@ public:
         add_stage(gate_up, params);
         add_stage(quant_act, params);
         add_stage(down, params);
+        add_stage(decode_mt, params);
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
@@ -565,8 +586,12 @@ public:
     }
 
     std::vector<size_t> get_stages_execution_order(const cldnn::kernel_impl_params& impl_params) const override {
-        if (token_count(impl_params.get_output_layout(0)) == 1) {
+        const size_t tokens = token_count(impl_params.get_output_layout(0));
+        if (tokens == 1) {
             return {0};
+        }
+        if (use_mt_decode(tokens)) {
+            return {7};
         }
         return {1, 2, 3, 4, 5, 6};
     }
