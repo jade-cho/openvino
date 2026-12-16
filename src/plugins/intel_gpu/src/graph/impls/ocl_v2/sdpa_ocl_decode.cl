@@ -1246,9 +1246,10 @@ KERNEL(sdpa_ocl_decode)(
 #if LASTWG_FINALIZE
     // The last workgroup of a head group to finish merges the partitions in place of pa_sdpa_finalization_stage
     // (same register-version arithmetic, so the output is bit-identical). wg_counter[get_group_id(1)] counts the
-    // finished partitions and is reset by the merging workgroup; the host zeroes it on allocation.
-    if (effective_seq_len > SEQ_LEN_PARTITION_SIZE && total_partitions_num > 1) {
-        const uint num_of_partitions = min((uint)CEIL_DIV(effective_seq_len, SEQ_LEN_PARTITION_SIZE), total_partitions_num);
+    // finished partitions and is reset by the merging workgroup; the host zeroes it on allocation. Above
+    // LASTWG_MAX_PARTS partitions the host runs the finalization stage instead and the counter stays untouched.
+    const uint num_of_partitions = min((uint)CEIL_DIV(effective_seq_len, SEQ_LEN_PARTITION_SIZE), total_partitions_num);
+    if (effective_seq_len > SEQ_LEN_PARTITION_SIZE && total_partitions_num > 1 && num_of_partitions <= LASTWG_MAX_PARTS) {
         barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
         if (sgid == 0 && lane == 0) {
             volatile __global atomic_int* cnt = (volatile __global atomic_int*)(wg_counter + get_group_id(1));

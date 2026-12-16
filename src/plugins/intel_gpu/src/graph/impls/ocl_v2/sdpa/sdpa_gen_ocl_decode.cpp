@@ -432,6 +432,14 @@ bool SDPAOclDecodeGenerator::lastwg_finalize(const RuntimeParams& params) {
     return enabled && decode_subgroup_size(params) == 16 && !desc->has_scores_output() && !desc->has_adaptive_rkv;
 }
 
+size_t SDPAOclDecodeGenerator::lastwg_max_partitions() {
+    static const size_t max_parts = [] {
+        const char* v = std::getenv("OV_GPU_PA_LASTWG_MAX");
+        return v == nullptr ? size_t{8} : static_cast<size_t>(std::strtoul(v, nullptr, 10));
+    }();
+    return max_parts;
+}
+
 bool SDPAOclDecodeGenerator::supported(const RuntimeParams& params) {
     const auto& device_info = params.get_device_info();
     // The device part (paged_attention.hpp): xe_hpc and Xe2+ XMX. xe_hpg keeps the opt kernels, so the SG8 reader is not
@@ -509,6 +517,7 @@ JitConstants SDPAOclDecodeGenerator::get_jit_constants(const RuntimeParams& para
     jit.make("SV_DIM_SGS", get_sv_dim_sgs(sg_per_wg, desc->v_head_size / c.sg, q.v_page_1d));
     jit.make("V_PAGE_1D", q.v_page_1d ? 1 : 0);
     jit.make("LASTWG_FINALIZE", lastwg_finalize(params) ? 1 : 0);
+    jit.make("LASTWG_MAX_PARTS", lastwg_max_partitions());
     static const bool pt_early = [] {
         const char* v = std::getenv("OV_GPU_PA_PT_EARLY");
         return v == nullptr || std::string(v) != "0";

@@ -2034,7 +2034,7 @@ public:
                     res_event = {execute_stage(res_event, instance, multi_tokens_mode ? pa_multi_token : pa_single_token)};
                 }
             }
-            if (num_of_partitions > 1 && !rt_params->use_sdpa_ocl && !lastwg) {
+            if (num_of_partitions > 1 && !rt_params->use_sdpa_ocl && (!lastwg || num_of_partitions > SDPAOclDecodeGenerator::lastwg_max_partitions())) {
                 res_event = {execute_stage(res_event, instance, multi_tokens_mode ? pa_multi_token_finalization : pa_single_token_finalization)};
             }
         }
