@@ -57,6 +57,7 @@ set(GPU_PLUGIN_OPS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/fully_connected.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gated_residual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/decoder_attn.cpp
     # NOTE: filename contains a literal space (pre-existing, not a typo introduced here)
     "${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gather tree.cpp"
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gather.cpp
@@ -216,6 +217,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/print_model_statistics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_gated_residual_scale_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/gated_residual_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_decoder_attn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/reduce_fc_dimensions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/remove_fq_before_dw_conv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/scale_down_gated_mlp_input.cpp
@@ -234,6 +236,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_OP_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/fully_connected.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/fully_connected_compressed.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/gated_residual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/decoder_attn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/gemm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/grouped_depth_to_space.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/grouped_space_to_depth.cpp

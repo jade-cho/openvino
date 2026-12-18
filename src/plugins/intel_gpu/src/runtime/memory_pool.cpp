@@ -36,12 +36,24 @@ memory::ptr memory_pool::alloc_memory(const layout& layout, allocation_type type
 
 memory_pool::~memory_pool() = default;
 
-bool memory_pool::has_conflict(const memory_set& mem_cand,
-                               const memory_restricter<uint32_t>& restrictions) {
-    return std::any_of(mem_cand.begin(), mem_cand.end(), [&restrictions](const auto& mem_usr) {
+// A scratch request only conflicts with the scratch buffers of its own primitive: the scratch of any other
+// primitive on the same dependency chain is dead once that primitive has been enqueued. Scratch against an
+// output buffer keeps the regular restrictions.
+bool memory_pool::has_conflict(const memory_set& mem_cand, const memory_restricter<uint32_t>& restrictions, bool scratch, size_t unique_id) {
+    return std::any_of(mem_cand.begin(), mem_cand.end(), [&](const auto& mem_usr) {
+        if (scratch && mem_usr._scratch) {
+            return mem_usr._unique_id == unique_id;
+        }
         return restrictions.contains(static_cast<uint32_t>(mem_usr._unique_id));
     });
 }
+
+namespace {
+memory_user make_user(memory_user user, bool scratch) {
+    user._scratch = scratch;
+    return user;
+}
+}  // namespace
 
 void memory_pool::release_memory(memory* mem, const size_t& unique_id, primitive_id prim_id, uint32_t network_id) {
     // check non padded pool first
@@ -174,7 +186,8 @@ memory::ptr memory_pool::get_from_non_padded_pool(const layout& layout,
                                                   const memory_restricter<uint32_t>& restrictions,
                                                   allocation_type type,
                                                   bool reset,
-                                                  bool is_dynamic) {
+                                                  bool is_dynamic,
+                                                  bool scratch) {
     const auto layout_bytes_count = layout.bytes_count();
 #ifdef ENABLE_ONEDNN_FOR_GPU
     const int f_block_size = get_feature_block_size(layout.format);
@@ -192,8 +205,8 @@ memory::ptr memory_pool::get_from_non_padded_pool(const layout& layout,
             (!format::is_blocked(layout.format) || layout.feature() % f_block_size == 0 ||
              (mem_layout.format == layout.format && mem_layout.feature() % f_block_size == layout.feature() % f_block_size)) &&
 #endif // ENABLE_ONEDNN_FOR_GPU
-            !has_conflict(it->second._users, restrictions)) {
-            it->second._users.insert(memory_user(MEM_USER(unique_id, network_id, prim_id, layout_bytes_count)));
+            !has_conflict(it->second._users, restrictions, scratch, unique_id)) {
+            it->second._users.insert(make_user(memory_user(MEM_USER(unique_id, network_id, prim_id, layout_bytes_count)), scratch));
             auto ret_mem = _engine->reinterpret_buffer(*it->second._memory, layout);
             ret_mem->from_memory_pool = true;
             return ret_mem;
@@ -204,8 +217,9 @@ memory::ptr memory_pool::get_from_non_padded_pool(const layout& layout,
     // didn't find anything for you? create new resource
     auto mem = alloc_memory(layout, type, reset);
     {
-        _non_padded_pool.emplace(layout_bytes_count,
-                                 memory_record({{MEM_USER(unique_id, network_id, prim_id, layout_bytes_count)}}, mem, network_id, type));
+        _non_padded_pool.emplace(
+            layout_bytes_count,
+            memory_record({make_user(memory_user(MEM_USER(unique_id, network_id, prim_id, layout_bytes_count)), scratch)}, mem, network_id, type));
 #ifdef GPU_DEBUG_CONFIG
         {
             GPU_DEBUG_IF(_config.get_dump_memory_pool()) {
@@ -225,7 +239,8 @@ memory::ptr memory_pool::get_from_padded_pool(const layout& layout,
                                               size_t unique_id,
                                               uint32_t network_id,
                                               const memory_restricter<uint32_t>& restrictions,
-                                              allocation_type type) {
+                                              allocation_type type,
+                                              bool scratch) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
     const int f_block_size = get_feature_block_size(layout.format);
 #endif // ENABLE_ONEDNN_FOR_GPU
@@ -233,29 +248,24 @@ memory::ptr memory_pool::get_from_padded_pool(const layout& layout,
     if (first_level_cache != _padded_pool.end()) {
         for (auto& rec_list : first_level_cache->second) {
             const auto& mem_layout = rec_list._memory->get_layout();
-            if (rec_list._network_id == network_id &&
-                rec_list._type == type &&
-                ((layout.format != format::b_fs_yx_fsv32 && layout.format != format::b_fs_zyx_fsv32) ||
-                 (layout.feature() % 32 == 0)) &&
+            if (rec_list._network_id == network_id && rec_list._type == type &&
+                ((layout.format != format::b_fs_yx_fsv32 && layout.format != format::b_fs_zyx_fsv32) || (layout.feature() % 32 == 0)) &&
 #ifdef ENABLE_ONEDNN_FOR_GPU
                 (!format::is_blocked(layout.format) || layout.feature() % f_block_size == 0 ||
                  mem_layout.feature() % f_block_size == layout.feature() % f_block_size) &&
 #endif // ENABLE_ONEDNN_FOR_GPU
                 // TODO: check if this condition always correct
-                layout.feature() <= mem_layout.feature() &&
-                layout.batch() <= mem_layout.batch() &&
-                mem_layout.format != format::fs_b_yx_fsv32 &&
-                layout.format != format::fs_b_yx_fsv32 &&
-                !has_conflict(rec_list._users, restrictions)) {
+                layout.feature() <= mem_layout.feature() && layout.batch() <= mem_layout.batch() && mem_layout.format != format::fs_b_yx_fsv32 &&
+                layout.format != format::fs_b_yx_fsv32 && !has_conflict(rec_list._users, restrictions, scratch, unique_id)) {
                 auto ret_mem = _engine->reinterpret_buffer(*(rec_list._memory), layout);
-                rec_list._users.insert({MEM_USER(unique_id, network_id, prim_id, ret_mem->size())});
+                rec_list._users.insert(make_user(memory_user(MEM_USER(unique_id, network_id, prim_id, ret_mem->size())), scratch));
                 ret_mem->from_memory_pool = true;
                 return ret_mem;
             }
         }
         auto mem = alloc_memory(layout, type);
         first_level_cache->second.emplace_back(
-            memory_record({{MEM_USER(unique_id, network_id, prim_id, mem->size())}}, mem, network_id, type));
+            memory_record({make_user(memory_user(MEM_USER(unique_id, network_id, prim_id, mem->size())), scratch)}, mem, network_id, type));
 #ifdef GPU_DEBUG_CONFIG
         {
             GPU_DEBUG_IF(_config.get_dump_memory_pool()) {
@@ -271,7 +281,8 @@ memory::ptr memory_pool::get_from_padded_pool(const layout& layout,
     }
     GPU_DEBUG_LOG << "[" << prim_id << "(" << unique_id << ")" << ": output]" << std::endl;
     auto mem = alloc_memory(layout, type);
-    std::list<memory_record> list = {memory_record({{MEM_USER(unique_id, network_id, prim_id, mem->size())}}, mem, network_id, type)};
+    std::list<memory_record> list = {
+        memory_record({make_user(memory_user(MEM_USER(unique_id, network_id, prim_id, mem->size())), scratch)}, mem, network_id, type)};
     _padded_pool.emplace(layout, std::move(list));
 #ifdef GPU_DEBUG_CONFIG
     {
@@ -299,7 +310,8 @@ memory::ptr memory_pool::get_memory(const layout& layout,
                                     allocation_type type,
                                     bool reusable_across_network,
                                     bool reset,
-                                    bool is_dynamic) {
+                                    bool is_dynamic,
+                                    bool scratch) {
     bool do_reuse = reusable_across_network;
     GPU_DEBUG_IF(_config.get_disable_memory_reuse()) {
         do_reuse = false;
@@ -323,9 +335,9 @@ memory::ptr memory_pool::get_memory(const layout& layout,
     }
     if (!layout.data_padding || is_dynamic) {
         // non-padded buffers. For dynamic shape, use non-padded pool even if it has padding because we will reset the buffer if it is reused
-        return get_from_non_padded_pool(layout, prim_id, unique_id, network_id, restrictions, type, reset, is_dynamic);
+        return get_from_non_padded_pool(layout, prim_id, unique_id, network_id, restrictions, type, reset, is_dynamic, scratch);
     }  // padded buffers
-        return get_from_padded_pool(layout, prim_id, unique_id, network_id, restrictions, type);
+    return get_from_padded_pool(layout, prim_id, unique_id, network_id, restrictions, type, scratch);
 }
 
 void memory_pool::clear_pool_for_network(uint32_t network_id) {

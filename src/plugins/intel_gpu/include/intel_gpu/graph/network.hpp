@@ -20,6 +20,7 @@
 #include <map>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <memory>
 #include <list>
@@ -184,6 +185,8 @@ public:
     // Returns whether the buffer of network output `output_id` may be the buffer of network input `input_id`.
     bool may_alias(const primitive_id& output_id, const primitive_id& input_id) const;
     std::shared_ptr<primitive_inst> get_primitive(const primitive_id& id);
+    // Memory currently bound to input primitive `inst` (nullptr when unset).
+    static memory::ptr get_input_data(const primitive_inst& inst);
     std::shared_ptr<const primitive_inst> get_primitive(const primitive_id& id) const;
     std::string get_primitive_info(const primitive_id& id) const;
     std::string get_implementation_info(const primitive_id& id) const;
@@ -273,6 +276,11 @@ private:
     bool _internal;
     bool _is_primary_stream;
     bool _is_dynamic = false;
+    // Megakernel: primitives that only build the RoPE cos / sin table of decoder_pre_attn kernels computing it
+    // themselves in decode, and the inputs telling the token count.
+    std::unordered_set<const primitive_inst*> _mk_rope_skip;
+    std::vector<const primitive_inst*> _mk_rope_roots;
+    bool _mk_prev_decode = false;
     bool _enable_profiling = false;
     bool _reset_arguments;
     bool _reuse_variable_mem = false;
@@ -292,6 +300,9 @@ private:
     std::vector<std::shared_ptr<primitive_inst>> _inputs;
     std::vector<std::shared_ptr<primitive_inst>> _outputs;
     std::list<std::shared_ptr<primitive_inst>> _exec_order;
+    // _exec_order with each input moved right before its first user: execute_impl runs this order so the host
+    // work of inputs that are needed late (e.g. per-layer KV cache) does not delay the first kernels.
+    std::vector<std::shared_ptr<primitive_inst>> _run_order;
     // First position of each primitive in _exec_order.
     std::unordered_map<const primitive_inst*, size_t> _exec_positions;
     // Set when create_static_impls_ahead() is enabled and some primitive can_create_static_impl_ahead()
@@ -325,6 +336,8 @@ private:
     /// @note expects that exec_order is constructed
     void prepare_record_replay();
     void build_exec_order();
+    void build_run_order();
+    void build_mk_rope_skip();
     void allocate_primitive_instance(program_node const& node);
     // A temporary instance of a node that may belong to another program, outside the execution order, and its removal.
     // Only propagate_constants runs such instances.

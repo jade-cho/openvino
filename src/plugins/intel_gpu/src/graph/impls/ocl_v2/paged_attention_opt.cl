@@ -1205,6 +1205,58 @@ KERNEL(pa_sdpa_finalization_stage)(
 #endif
     const uint num_of_partitions = min((uint)CEIL_DIV(effective_seq_len, SEQ_LEN_PARTITION_SIZE), total_partitions_num);
 
+#if FIN_SGS > 1
+    // One workgroup per (sequence, head): FIN_SGS subgroups split the partitions, each covers all V_HEAD_SIZE values,
+    // and the partial sums meet in SLM. The plain version below runs one subgroup per 16 values through every
+    // partition in turn, which leaves most of the GPU idle at long context.
+    __local SOFTMAX_ACCUMULATOR_TYPE fin_red[FIN_SGS][V_HEAD_SIZE];
+    if (num_of_partitions <= 1) {
+        return;
+    }
+    const uint sgid = get_sub_group_id();
+    const uint stat_base = seq_idx * HEADS_NUM * total_partitions_num + head_num_idx * total_partitions_num;
+    SOFTMAX_ACCUMULATOR_TYPE local_max_logit = SOFTMAX_ACCUMULATOR_VAL_MIN;
+    for (uint p = sglid; p < num_of_partitions; p += SUBGROUP_SIZE) {
+        local_max_logit = SOFTMAX_ACCUMULATOR_MAX_FUNC(local_max_logit, max_logits[stat_base + p]);
+    }
+    const SOFTMAX_ACCUMULATOR_TYPE global_max = sub_group_reduce_max(local_max_logit);
+    SOFTMAX_ACCUMULATOR_TYPE local_exp_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+    for (uint p = sglid; p < num_of_partitions; p += SUBGROUP_SIZE) {
+        local_exp_sum += exp_sums[stat_base + p] * native_exp(max_logits[stat_base + p] - global_max);
+    }
+    const SOFTMAX_ACCUMULATOR_TYPE global_sum = sub_group_reduce_add(local_exp_sum);
+
+    SOFTMAX_ACCUMULATOR_TYPE acc[V_HEAD_SIZE / SUBGROUP_SIZE];
+    unroll_for (uint k = 0; k < V_HEAD_SIZE / SUBGROUP_SIZE; k++) {
+        acc[k] = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+    }
+    const __global OUTPUT_TYPE* tmp_head = tmp_out + (seq_idx * HEADS_NUM + head_num_idx) * total_partitions_num * V_HEAD_SIZE;
+    // Subgroup sgid takes partitions sgid, sgid + FIN_SGS, ...; lane j holds the weight of the j-th of a batch of 16.
+    for (uint b = sgid; b < num_of_partitions; b += FIN_SGS * SUBGROUP_SIZE) {
+        const uint p = b + sglid * FIN_SGS;
+        const SOFTMAX_ACCUMULATOR_TYPE w =
+            p < num_of_partitions ? exp_sums[stat_base + p] * native_exp(max_logits[stat_base + p] - global_max) : SOFTMAX_ACCUMULATOR_VAL_ZERO;
+        const uint cnt = min((uint)SUBGROUP_SIZE, (num_of_partitions - b + FIN_SGS - 1) / FIN_SGS);
+        for (uint j = 0; j < cnt; j++) {
+            const SOFTMAX_ACCUMULATOR_TYPE wj = sub_group_broadcast(w, j);
+            const __global OUTPUT_TYPE* row = tmp_head + (b + j * FIN_SGS) * V_HEAD_SIZE;
+            unroll_for (uint k = 0; k < V_HEAD_SIZE / SUBGROUP_SIZE; k++) {
+                acc[k] += TO_SOFTMAX_ACCUMULATOR_TYPE(row[k * SUBGROUP_SIZE + sglid]) * wj;
+            }
+        }
+    }
+    unroll_for (uint k = 0; k < V_HEAD_SIZE / SUBGROUP_SIZE; k++) {
+        fin_red[sgid][k * SUBGROUP_SIZE + sglid] = acc[k];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint d = sgid * SUBGROUP_SIZE + sglid; d < V_HEAD_SIZE; d += FIN_SGS * SUBGROUP_SIZE) {
+        SOFTMAX_ACCUMULATOR_TYPE r = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+        for (uint i = 0; i < FIN_SGS; i++) {
+            r += fin_red[i][d];
+        }
+        output[seq_idx * (HEADS_NUM * V_HEAD_SIZE) + head_num_idx * V_HEAD_SIZE + d] = TO_OUTPUT_TYPE(r / global_sum);
+    }
+#else
     if (num_of_partitions <= 1) {
         /* Short path, no need any actions for currently processing sequence */
         return;
@@ -1310,6 +1362,7 @@ KERNEL(pa_sdpa_finalization_stage)(
 
         output[out_offset] = TO_OUTPUT_TYPE(acc);
     }
+#endif  // FIN_SGS > 1
 }
 
 #endif

@@ -35,6 +35,15 @@ public:
     // memory fits. Used by the jit and the dispatch. Tuning override: SDPA_OCL_DECODE_M.
     [[nodiscard]] static size_t get_q_per_wg(const RuntimeParams& params);
 
+    // The last workgroup of each head group merges the partitions, so the finalization stage is not run. Needs
+    // the wg counter internal buffer (index 6, zeroed on allocation). Off: OV_GPU_PA_LASTWG=0.
+    [[nodiscard]] static bool lastwg_finalize(const RuntimeParams& params);
+
+    // Most partitions the last workgroup merges; above it the kernel leaves the merge to the finalization stage,
+    // which spreads it over every head and value (one workgroup reading 127 partitions at 32K keys took 2x the
+    // finalization time on B70). 8 is the register merge path's limit. Tuning override: OV_GPU_PA_LASTWG_MAX.
+    [[nodiscard]] static size_t lastwg_max_partitions();
+
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override;
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override;

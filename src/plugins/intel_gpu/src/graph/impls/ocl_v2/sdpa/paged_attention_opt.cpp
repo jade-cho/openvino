@@ -797,6 +797,21 @@ public:
     }
 };
 
+// Subgroups per (sequence, head) workgroup of the single-token finalization (FIN_SGS in pa_sdpa_finalization_stage).
+// They split the partitions; 1 keeps one subgroup per 16 values walking every partition, which took 35 us a layer at
+// 32K keys on B70 against about 7 us with 16. OV_GPU_PA_FIN_SGS overrides (1 = plain version).
+size_t single_token_fin_sgs(const kernel_impl_params& params) {
+    static const size_t env = [] {
+        const char* v = std::getenv("OV_GPU_PA_FIN_SGS");
+        return v == nullptr ? size_t{16} : static_cast<size_t>(std::strtoul(v, nullptr, 10));
+    }();
+    const auto desc = params.typed_desc<paged_attention>();
+    if (env <= 1 || desc->has_scores_output() || desc->v_head_size % subgroup_size != 0) {
+        return 1;
+    }
+    return std::min(env, params.get_device_info().max_work_group_size / subgroup_size);
+}
+
 class PagedAttentionGeneratorSingleTokenFinalization : public PagedAttentionGeneratorBase {
 public:
     PagedAttentionGeneratorSingleTokenFinalization() : PagedAttentionGeneratorBase("_single_token_finalization") {}
@@ -804,6 +819,7 @@ public:
         auto jit = PagedAttentionGeneratorBase::get_jit_constants(params);
         jit.make("SDPA_STAGE_1", 1);
         jit.make("HEADS_PER_WI", 1);
+        jit.make("FIN_SGS", single_token_fin_sgs(params));
 
         const auto& in_offsets_map = params.in_port_to_shape_info_offset;
         const auto& out_offsets_map = params.out_port_to_shape_info_offset;
@@ -843,8 +859,14 @@ public:
             const size_t heads_num = desc->heads_num;
             const size_t head_size = desc->v_head_size;
 
-            wgs.global = {total_tokens, heads_num, head_size};
-            wgs.local = {1, 1, subgroup_size};
+            const size_t fin_sgs = single_token_fin_sgs(params);
+            if (fin_sgs > 1) {
+                wgs.global = {total_tokens, heads_num, fin_sgs * subgroup_size};
+                wgs.local = {1, 1, fin_sgs * subgroup_size};
+            } else {
+                wgs.global = {total_tokens, heads_num, head_size};
+                wgs.local = {1, 1, subgroup_size};
+            }
 
             scalars[0].t = ScalarDescriptor::Types::UINT32;
             scalars[0].v.u32 = static_cast<uint32_t>(rtp->num_of_partitions);
@@ -2001,7 +2023,10 @@ public:
         assert(rt_params != nullptr);
         prepare_internal_buffers(static_cast<paged_attention_inst&>(instance), rt_params->stage, rt_params->use_sdpa_ocl, rt_params->query_block_size);
         std::vector<event::ptr> res_event = events;
-        if (desc->write_kv_cache) {
+        // Megakernel PoC: decoder_pre_attn (one token) already wrote this step's K/V into the cache.
+        const bool kv_written_by_mk = desc->kv_update_in_decode_mk && rt_params->stage == PagedAttentionStage::GENERATE &&
+                                      params.get_input_layout(PagedAttentionInputIdx::QUERY).get_shape()[0] == 1;
+        if (desc->write_kv_cache && !kv_written_by_mk) {
             if (has_rotated_blocks) {
                 const auto& rotated_block_indices_input = params.get_input_layout(PagedAttentionInputIdx::ROTATED_BLOCK_INDICES);
                 if (rotated_block_indices_input.get_partial_shape()[0].get_length() > 0) {
@@ -2011,6 +2036,10 @@ public:
             res_event = {execute_stage(res_event, instance, kv_cache_update)};
         }
 
+        const bool lastwg = rt_params->use_ocl_decode && SDPAOclDecodeGenerator::lastwg_finalize(params);
+        if (!lastwg) {
+            m_counter_zero = nullptr;
+        }
         if (rt_params->stage == PagedAttentionStage::PREFILL) {
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
             if (rt_params->use_sdpa_ocl) {
@@ -2025,7 +2054,16 @@ public:
             auto num_of_partitions = rt_params->num_of_partitions;
             if (rt_params->use_ocl_decode) {
                 // GENERATE only (set in update_rt_params); writes the same per-partition
-                // intermediates, so the finalization below still applies.
+                // intermediates, so the finalization below still applies unless the kernel merges them itself.
+                if (lastwg) {
+                    // The counters must start at zero; the kernel resets them, but other stages lay out
+                    // a different buffer at this index.
+                    const auto& counter = instance.get_intermediates_memories().at(6);
+                    if (!m_counter_zero || counter->buffer_ptr() != m_counter_zero->buffer_ptr()) {
+                        res_event = {counter->fill(instance.get_network().get_stream(), res_event, false)};
+                        m_counter_zero = counter;
+                    }
+                }
                 res_event = {execute_stage(res_event, instance, pa_sdpa_ocl_decode)};
             } else if (rt_params->use_gqa_kernel && !rt_params->use_sdpa_ocl) {
                 res_event = {execute_stage(res_event,
@@ -2041,7 +2079,7 @@ public:
                     res_event = {execute_stage(res_event, instance, multi_tokens_mode ? pa_multi_token : pa_single_token)};
                 }
             }
-            if (num_of_partitions > 1 && !rt_params->use_sdpa_ocl) {
+            if (num_of_partitions > 1 && !rt_params->use_sdpa_ocl && (!lastwg || num_of_partitions > SDPAOclDecodeGenerator::lastwg_max_partitions())) {
                 res_event = {execute_stage(res_event, instance, multi_tokens_mode ? pa_multi_token_finalization : pa_single_token_finalization)};
             }
         }
@@ -2232,6 +2270,10 @@ public:
             internal_buffers.emplace_back(buf_elements_count * element_size, indexes_dt);      // 5: softmax exp_sums
             internal_buffers.emplace_back(buf_elements_count * element_size, indexes_dt);      // 6: softmax max_logits
             internal_buffers.emplace_back(tmp_out_elements_count * element_size, indexes_dt);  // 7: intermediate output
+        }
+        if (stage == PagedAttentionStage::GENERATE && !use_sdpa_ocl && SDPAOclDecodeGenerator::lastwg_finalize(params)) {
+            // 6: per (sequence, head group) count of finished partitions, see sdpa_ocl_decode (LASTWG_FINALIZE).
+            internal_buffers.emplace_back(total_tokens * desc->heads_num, ov::element::i32, false, not_shareable);
         }
 
         const auto multi_tokens_mode = stage == PagedAttentionStage::MIXED;
@@ -2483,6 +2525,10 @@ public:
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
         return make_deep_copy<PagedAttentionOptImpl>(this);
     }
+
+private:
+    // The LASTWG_FINALIZE counter buffer last zeroed; holding it keeps a new allocation from reusing the address.
+    cldnn::memory::ptr m_counter_zero;
 };
 
 std::unique_ptr<primitive_impl> PagedAttentionOpt::create_impl(const program_node& node, const kernel_impl_params& params) const {

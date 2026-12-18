@@ -10,6 +10,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <cstdlib>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -121,6 +122,7 @@
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
+#include "plugin/transformations/fuse_decoder_attn.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
 #include "plugin/transformations/increase_position_ids_precision.hpp"
@@ -2136,6 +2138,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::OptimizeSubsequentReshapes>();
 
         manager.register_pass<ov::intel_gpu::SinkReshape>();
+
+        // Megakernel PoC: OV_GPU_MK=1 (both), pre, post; unset or 0 disables.
+        if (const char* mk = std::getenv("OV_GPU_MK"); mk != nullptr && std::string(mk) != "0") {
+            const std::string mode(mk);
+            if (mode == "1" || mode == "pre") {
+                manager.register_pass<ov::intel_gpu::FuseDecoderPreAttn>();
+            }
+            if (mode == "1" || mode == "post") {
+                manager.register_pass<ov::intel_gpu::FuseDecoderPostAttn>();
+            }
+        }
 
         if (device_info.supports_immad && config.get_use_onednn()) {
             const bool asymmetric_dyn_quant = config.get_asym_dynamic_quantization();

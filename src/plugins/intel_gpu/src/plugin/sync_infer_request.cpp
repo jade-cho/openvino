@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -421,6 +422,9 @@ void SyncInferRequest::enqueue() {
     // USM-host output block.
     std::unordered_set<const void*> input_host_ptrs;
     const bool need_alias_detection = !m_output_memory_blocks.empty();
+    // TEMP (megakernel PoC): OV_GPU_NO_BOUND_INPUT_REUSE=1 restores the full prepare_input() for every input (A/B).
+    static const bool reuse_bound_inputs = std::getenv("OV_GPU_NO_BOUND_INPUT_REUSE") == nullptr;
+    const cldnn::network* current_network = m_graph->get_network().get();
 
     for (const auto& it : m_input_ports_map) {
         size_t port_idx = it.first;
@@ -446,12 +450,15 @@ void SyncInferRequest::enqueue() {
             auto events = prepare_batched_input(port_idx, port, m_batched_tensors.at(port.get_tensor_ptr()));
             std::move(events.begin(), events.end(), std::back_inserter(dependencies));
         } else {
-            cldnn::primitive_id internal_name = m_graph->input_port_index_to_internal(port_idx)[0];
             TensorWrapper user_tensor;
             {
                 auto inputs = m_user_inputs.read();
                 user_tensor = inputs->at(port_idx);
             }
+            if (reuse_bound_inputs && !need_alias_detection && is_input_still_bound(port_idx, user_tensor, current_network)) {
+                continue;
+            }
+            cldnn::primitive_id internal_name = m_graph->input_port_index_to_internal(port_idx)[0];
             // ensure user tensor is contiguous
             const auto contiguous_tensor = ensure_contiguous(user_tensor.ptr);
             const bool is_repacked = contiguous_tensor != user_tensor.ptr;
@@ -475,6 +482,11 @@ void SyncInferRequest::enqueue() {
                 if (remote_tensor && events.empty() && !is_repacked && port.get_partial_shape().is_static() &&
                     !is_convert_required(remote_tensor->get_element_type(), convert_to_supported_device_type(remote_tensor->get_element_type()))) {
                     m_bound_remote_inputs[port_idx] = {remote_tensor, remote_tensor->get_original_memory(), network->get_output_memory(internal_name)};
+                }
+                if (reuse_bound_inputs && events.empty() && !is_repacked && m_identity_beam_idx_inputs.count(internal_name) == 0) {
+                    remember_bound_input(port_idx, internal_name, user_tensor);
+                } else {
+                    m_bound_inputs.erase(port_idx);
                 }
                 std::move(events.begin(), events.end(), std::back_inserter(dependencies));
             }
@@ -1130,6 +1142,47 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_batched_input(size_t in
     }
 
     return ret_events;
+}
+
+bool SyncInferRequest::is_input_still_bound(size_t port_idx, const TensorWrapper& user_tensor, const cldnn::network* network) const {
+    auto it = m_bound_inputs.find(port_idx);
+    if (it == m_bound_inputs.end()) {
+        return false;
+    }
+    const auto& bound = it->second;
+    if (bound.network != network || user_tensor.ptr != bound.user || user_tensor.ptr->get_shape() != bound.shape) {
+        return false;
+    }
+    auto plugin_it = m_plugin_inputs.find(port_idx);
+    if (plugin_it == m_plugin_inputs.end() || plugin_it->second.ptr.get() != bound.plugin) {
+        return false;
+    }
+    return cldnn::network::get_input_data(*bound.inst) == bound.memory;
+}
+
+void SyncInferRequest::remember_bound_input(size_t port_idx, const cldnn::primitive_id& internal_name, const TensorWrapper& user_tensor) {
+    m_bound_inputs.erase(port_idx);
+    auto plugin_it = m_plugin_inputs.find(port_idx);
+    if (plugin_it == m_plugin_inputs.end() || !user_tensor.ptr) {
+        return;
+    }
+    // Only inputs that the network reads in place: the user's remote tensor itself or the device view of its USM host tensor.
+    const auto* plugin = plugin_it->second.ptr.get();
+    bool in_place = plugin == user_tensor.ptr.get();
+    if (!in_place) {
+        auto usm_host = std::dynamic_pointer_cast<USMHostTensor>(user_tensor.ptr);
+        in_place = usm_host && usm_host->get_impl().get() == plugin && usm_host->get_impl()->get_context() == m_context;
+    }
+    if (!in_place || !std::dynamic_pointer_cast<RemoteTensorImpl>(plugin_it->second.ptr)) {
+        return;
+    }
+    auto network = m_graph->get_network();
+    auto inst = network->get_primitive(internal_name);
+    auto memory = cldnn::network::get_input_data(*inst);
+    if (!memory) {
+        return;
+    }
+    m_bound_inputs[port_idx] = {user_tensor.ptr, user_tensor.ptr->get_shape(), plugin, network.get(), std::move(inst), std::move(memory)};
 }
 
 std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string& internal_name,

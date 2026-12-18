@@ -137,6 +137,21 @@ private:
     mutable GuardedMap m_user_outputs;
 
     std::unordered_map<size_t, TensorWrapper> m_plugin_inputs;
+
+    // Input bound on a previous enqueue without a copy (remote or USM host tensor of this context).
+    // While the user tensor, its shape, the plugin tensor and the network input memory are unchanged,
+    // enqueue() skips prepare_input() for that port (e.g. 72 KV cache inputs per LLM decode step).
+    struct BoundInput {
+        std::shared_ptr<ov::ITensor> user;  // held so that a new tensor can not reuse the address
+        ov::Shape shape;
+        const ov::ITensor* plugin = nullptr;
+        const cldnn::network* network = nullptr;  // the request switches graphs between streams
+        std::shared_ptr<cldnn::primitive_inst> inst;
+        cldnn::memory::ptr memory;
+    };
+    std::unordered_map<size_t, BoundInput> m_bound_inputs;
+    bool is_input_still_bound(size_t port_idx, const TensorWrapper& user_tensor, const cldnn::network* network) const;
+    void remember_bound_input(size_t port_idx, const cldnn::primitive_id& internal_name, const TensorWrapper& user_tensor);
     std::unordered_map<size_t, TensorWrapper> m_plugin_outputs;
 
     // Static remote inputs bound by the previous enqueue: prepare_input() is skipped while the user tensor, its shape, its

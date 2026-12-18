@@ -19,6 +19,7 @@
 #include "convolution_inst.h"
 #include "crop_inst.h"
 #include "data_inst.h"
+#include "decoder_attn_inst.h"
 #include "deconvolution_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "eltwise_inst.h"
@@ -173,15 +174,24 @@ static memory::ptr get_memory_from_pool(engine& _engine,
                                         bool reusable_across_network,
                                         const memory_restricter<uint32_t>& memory_dependencies,
                                         bool reset = true,
-                                        memory* curr_memory = nullptr) {
+                                        memory* curr_memory = nullptr,
+                                        bool scratch = false) {
     OPENVINO_ASSERT(!layout.is_dynamic() || layout.has_upper_bound(), "[GPU] Can't allocate output for dynamic layout without upper bound");
     // Use layout with max tensor for dynamic shape with upper bound
     if (_node.get_program().get_config().get_enable_memory_pool()) {
         if (curr_memory != nullptr) {
             pool.release_memory(curr_memory, _node.get_unique_id(), _node.id(), net_id);
         }
-        return pool
-            .get_memory(layout, _node.id(), _node.get_unique_id(), net_id, memory_dependencies, type, reusable_across_network, reset, _node.is_dynamic());
+        return pool.get_memory(layout,
+                               _node.id(),
+                               _node.get_unique_id(),
+                               net_id,
+                               memory_dependencies,
+                               type,
+                               reusable_across_network,
+                               reset,
+                               _node.is_dynamic(),
+                               scratch);
     }
     return pool.get_memory(layout, type, reset);
 }
@@ -3099,6 +3109,19 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
     OPENVINO_ASSERT(_max_output_layout_count.size() == get_node().get_output_layouts().size());
 }
 
+// Megakernel scratch may share one pool buffer across layers: on an in-order queue it is dead once its kernel ran.
+// OV_GPU_MK_SCRATCH=0 keeps the regular per-primitive restrictions.
+bool primitive_inst::is_scratch_shareable_across_primitives() const {
+    if (!_node->is_type<decoder_pre_attn>() && !_node->is_type<decoder_post_attn>()) {
+        return false;
+    }
+    if (get_network().get_stream().get_queue_type() != QueueTypes::in_order) {
+        return false;
+    }
+    const char* e = std::getenv("OV_GPU_MK_SCRATCH");
+    return e == nullptr || std::string(e) != "0";
+}
+
 memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_t idx, bool reset, bool lockable, bool shareable) {
     const bool has_non_allocated_output = std::any_of(_outputs.begin(), _outputs.end(), [](const auto& output) {
         return output == nullptr;
@@ -3171,7 +3194,8 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
                                         shareable,
                                         _runtime_memory_dependencies,
                                         reset,
-                                        _intermediates_memory.size() > idx ? _intermediates_memory[idx].get() : nullptr);
+                                        _intermediates_memory.size() > idx ? _intermediates_memory[idx].get() : nullptr,
+                                        shareable && is_scratch_shareable_across_primitives());
     GPU_DEBUG_LOG << " [" << get_network().get_id() << ":" << get_node().id() << ": internal buf " << idx << "] " << alloc_type << " " << ret_mem->buffer_ptr()
                   << std::endl;
     return ret_mem;

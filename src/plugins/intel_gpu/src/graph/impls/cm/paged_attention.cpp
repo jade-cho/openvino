@@ -558,6 +558,7 @@ public:
 
         GPU_DEBUG_TRACE_DETAIL << "ov::intel_gpu::cm::PagedAttentionCmImpl::execute():  stage = " << static_cast<int>(rt_params->stage) << std::endl;
         std::vector<event::ptr> res_event = events;
+        OPENVINO_ASSERT(!desc->kv_update_in_decode_mk, "[GPU] Megakernel PoC: the KV update fused into decoder_pre_attn needs the OCL paged attention");
         if (desc->write_kv_cache) {
             res_event = {execute_stage(res_event, instance, kv_cache_update)};
         }
